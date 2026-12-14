@@ -261,6 +261,8 @@ def _clean_overlay(ov):
     ov.share_visible = co.SHOW_IN_SCREEN_SHARE_DEFAULT
     ov.read_only = (co.PERMISSION_MODE == "plan")
     ov.orb_pet = co.ORB_PET_DEFAULT     # the animated-icon setting, and a brain with no leftovers
+    ov.auto_hide_seconds = co.AUTO_HIDE_SECONDS   # the ⚙ auto-hide choice, and the pin it shows
+    ov._show_pin()
     ov._pet_brain.reset(0.0)
     ov.overlay_name = ""
     ov._model = None

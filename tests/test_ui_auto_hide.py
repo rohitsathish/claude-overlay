@@ -12,11 +12,14 @@ import pytest
 import claude_overlay as co
 import config
 
+# Taken at collection, before conftest's session fixture stubs it out for the suite.
+_REAL_INSTALL_TRAY_ICON = co.Overlay._install_tray_icon
+
 
 @pytest.fixture
 def auto(overlay, monkeypatch):
     calls = []
-    monkeypatch.setattr(co, "AUTO_HIDE_SECONDS", 30)
+    monkeypatch.setattr(overlay, "auto_hide_seconds", 30)
     monkeypatch.setattr(overlay, "visible", True)
     monkeypatch.setattr(overlay, "busy", False)
     monkeypatch.setattr(overlay, "_idle_since", 1000.0)
@@ -161,8 +164,95 @@ def test_toggling_the_pin_remembers_it_and_restarts_the_countdown(overlay, monke
 
 def test_no_pin_button_while_auto_hide_is_off(overlay):
     # The suite builds the overlay with the committed default (auto-hide off).
-    assert config.AUTO_HIDE_SECONDS == 0 and overlay.pin_btn is None
-    overlay._paint_pin()                     # a harmless no-op then
+    assert config.AUTO_HIDE_SECONDS == 0 and overlay.auto_hide_seconds == 0
+    assert not overlay.pin_btn.winfo_manager()
+
+
+def test_auto_hide_off_never_hides(auto, monkeypatch):
+    ov, calls = auto
+    ov.auto_hide_seconds = 0
+    monkeypatch.setattr(ov, "_auto_hide_paused", lambda: False)
+    ov._auto_hide_check(now=99999.0)
+    assert calls == [] and ov.visible is True
+
+
+# ── the ⚙ menu's auto-hide delay ──────────────────────────────────────────────────────────
+
+def _auto_hide_row(ov):
+    return next((lbl, cmd) for lbl, cmd in ov._gear_items() if "Auto-hide" in lbl)
+
+
+def test_gear_menu_offers_the_delays_and_ticks_the_active_one(overlay, monkeypatch):
+    monkeypatch.setattr(overlay, "auto_hide_seconds", 20)
+    lbl, sub = _auto_hide_row(overlay)
+    assert lbl.strip() == "Auto-hide: 20 s"
+    assert [l.strip("✓ ") for l, _ in sub] == ["Off", "10 s", "20 s", "30 s", "1 min",
+                                                "2 min", "5 min"]
+    assert [l.strip(" ") for l, _ in sub if "✓" in l] == ["✓  20 s"]
+
+
+def test_choosing_a_delay_applies_now_and_is_remembered(overlay, monkeypatch):
+    monkeypatch.setattr(overlay, "auto_hide_seconds", 0)
+    monkeypatch.setattr(overlay, "_idle_since", 0.0)
+    _, sub = _auto_hide_row(overlay)
+    dict((l.strip("✓ "), c) for l, c in sub)["1 min"]()
+    assert overlay.auto_hide_seconds == 60 and co._load_state().get("auto_hide_seconds") == 60
+    assert time.monotonic() - overlay._idle_since < 1.0         # a full countdown from now
+    assert overlay.pin_btn.winfo_manager() == "pack"           # the pin comes with it
+    overlay.set_auto_hide(0)
+    assert co._load_state().get("auto_hide_seconds") == 0 and not overlay.pin_btn.winfo_manager()
+
+
+def test_remembered_delay_wins_over_config_at_launch(monkeypatch):
+    monkeypatch.setattr(co, "AUTO_HIDE_SECONDS", 20)
+    co._save_state(auto_hide_seconds=120)
+    assert co._startup_auto_hide() == 120
+    co._save_state(auto_hide_seconds=0)                          # "Off" is a real choice too
+    assert co._startup_auto_hide() == 0
+
+
+@pytest.mark.parametrize("bad", [45, -10, "30", True, None, 30.0])
+def test_invalid_remembered_delay_falls_back_to_config(monkeypatch, bad):
+    monkeypatch.setattr(co, "AUTO_HIDE_SECONDS", 20)
+    co._save_state(auto_hide_seconds=bad)
+    assert co._startup_auto_hide() == 20
+
+
+# ── the title-bar —: hide to the tray ─────────────────────────────────────────────────────
+
+def test_minimize_hides_to_the_tray_when_it_is_up(overlay, monkeypatch):
+    calls = []
+    monkeypatch.setattr(co, "IS_MAC", False)
+    monkeypatch.setattr(overlay, "_tray_up", True)
+    monkeypatch.setattr(overlay, "visible", True)
+    monkeypatch.setattr(overlay.root, "withdraw", lambda: calls.append("hide"))
+    monkeypatch.setattr(overlay, "toggle_collapse", lambda: calls.append("collapse"))
+    overlay.minimize()
+    assert calls == ["hide"] and overlay.visible is False
+
+
+@pytest.mark.parametrize("tray_up, mac", [(False, False), (True, True)])
+def test_minimize_collapses_to_the_orb_without_a_tray(overlay, monkeypatch, tray_up, mac):
+    calls = []
+    monkeypatch.setattr(co, "IS_MAC", mac)
+    monkeypatch.setattr(overlay, "_tray_up", tray_up)
+    monkeypatch.setattr(overlay, "visible", True)
+    monkeypatch.setattr(overlay.root, "withdraw", lambda: calls.append("hide"))
+    monkeypatch.setattr(overlay, "toggle_collapse", lambda: calls.append("collapse"))
+    overlay.minimize()
+    assert calls == ["collapse"] and overlay.visible is True
+
+
+@pytest.mark.parametrize("tray_icon, installed, up", [(False, True, False), (True, False, False),
+                                                      (True, True, True)])
+def test_minimize_goes_to_the_tray_only_once_the_icon_is_installed(
+        overlay, monkeypatch, tray_icon, installed, up):
+    monkeypatch.setattr(co, "IS_MAC", False)
+    monkeypatch.setattr(co, "TRAY_ICON", tray_icon)
+    monkeypatch.setattr(co, "install_tray_icon", lambda **kw: installed, raising=False)
+    monkeypatch.setattr(overlay, "_tray_up", False)
+    _REAL_INSTALL_TRAY_ICON(overlay)
+    assert overlay._tray_up is up
 
 
 def test_pin_paints_its_state(overlay, monkeypatch):

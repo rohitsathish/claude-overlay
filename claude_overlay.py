@@ -642,6 +642,23 @@ def _startup_effort(provider="claude"):
     return EFFORT
 
 
+# The ⚙ menu's auto-hide choices, in seconds (0 = off).
+AUTO_HIDE_CHOICES = (0, 10, 20, 30, 60, 120, 300)
+
+
+def _auto_hide_label(seconds):
+    return "Off" if not seconds else f"{seconds} s" if seconds < 60 else f"{seconds // 60} min"
+
+
+def _startup_auto_hide():
+    """The auto-hide delay picked in the ⚙ menu last time; config's AUTO_HIDE_SECONDS only
+    seeds the first launch. A saved value the menu doesn't offer falls back to config."""
+    saved = _load_state().get("auto_hide_seconds")
+    if type(saved) is int and saved in AUTO_HIDE_CHOICES:
+        return saved
+    return AUTO_HIDE_SECONDS
+
+
 # Every event kind a WORKER emits. Switching agents purges these from ui_q so nothing the old
 # one already queued (the tail of a stream, its "ready", its session id) lands in the new
 # conversation; events from the UI's own helper threads (attach, sessions, updates) survive.
@@ -810,6 +827,7 @@ class Overlay:
         # cancelled on expand, so none of it can cost the expanded overlay anything.
         self.orb_pet = bool(_load_state().get("orb_pet", ORB_PET_DEFAULT))
         self.pinned = bool(_load_state().get("pinned", False))   # title-bar pin: pauses auto-hide
+        self.auto_hide_seconds = _startup_auto_hide()   # 0 = off; set from the ⚙ menu
         self._pet_brain = orbpet.PetBrain()
         self._pet_frames = None         # {pose: PIL image}, drawn once on a background thread
         self._pet_rendering = False     # that thread is running
@@ -830,7 +848,8 @@ class Overlay:
         self._hide_request = False        # the tray menu's Hide (set off the UI thread)
         self._quit_request = False        # the tray menu's Quit (set off the UI thread)
         self._hotkey_last = 0.0           # monotonic time of the last hotkey callback (repeat filter)
-        self._idle_since = time.monotonic()   # auto-hide countdown start (AUTO_HIDE_SECONDS)
+        self._idle_since = time.monotonic()   # auto-hide countdown start (auto_hide_seconds)
+        self._tray_up = False             # the tray icon is installed: the title-bar — hides to it
         self._taskbar_nudge_pending = False   # started hidden: taskbar style not yet stamped
         self._model = None
         self._chosen_model = _startup_model(self.provider)   # the model picked from the menu
@@ -950,8 +969,7 @@ class Overlay:
 
         self._build()
         self._register_hotkey()
-        if AUTO_HIDE_SECONDS > 0:
-            self.root.after(1000, self._auto_hide_tick)
+        self.root.after(1000, self._auto_hide_tick)   # always armed: the ⚙ menu can turn it on
         self.root.after(60, self._poll)
 
     def px(self, v):
@@ -2058,9 +2076,10 @@ class Overlay:
         if IS_MAC or not TRAY_ICON:
             return
         flag = lambda name: (lambda: setattr(self, name, True))
-        install_tray_icon(on_click=flag("_toggle_request"), on_show=flag("_show_request"),
-                          on_hide=flag("_hide_request"), on_quit=flag("_quit_request"),
-                          is_visible=lambda: self.visible, tooltip="Claude Overlay")
+        self._tray_up = bool(install_tray_icon(
+            on_click=flag("_toggle_request"), on_show=flag("_show_request"),
+            on_hide=flag("_hide_request"), on_quit=flag("_quit_request"),
+            is_visible=lambda: self.visible, tooltip="Claude Overlay"))
 
     def _after_taskbar_show(self, geo=None):
         if not self.visible:            # hidden in the 10 ms gap (tray, hotkey): stay hidden,
@@ -2254,15 +2273,14 @@ class Overlay:
                                    bg=T["bg"], fg=T["faint"], font=self.f_small, cursor="hand2")
         self.title_hint.bind("<Button-1>", lambda e: self._begin_rename())
         self._title_btn(bar, "✕", self.quit)
-        self._title_btn(bar, "—", self.toggle_collapse)
-        # The pin sits just left of the window buttons, and only where auto-hide is on, since
-        # pausing it is all the pin does.
-        self.pin_btn = None
-        if AUTO_HIDE_SECONDS > 0:
-            self.pin_btn = self._title_btn(bar, "", self.toggle_pin)
-            self.pin_btn.configure(font=self.f_icon, width=2)
-            self.pin_btn.bind("<Leave>", lambda e: self._paint_pin())   # back to the state colour
-            self._paint_pin()
+        self.min_btn = self._title_btn(bar, "—", self.minimize)
+        # The pin sits just left of the window buttons, and only while auto-hide is on, since
+        # pausing it is all the pin does (_show_pin packs or drops it as the ⚙ choice changes).
+        self.pin_btn = self._title_btn(bar, "", self.toggle_pin)
+        self.pin_btn.configure(font=self.f_icon, width=2)
+        self.pin_btn.bind("<Leave>", lambda e: self._paint_pin())   # back to the state colour
+        self._paint_pin()
+        self._show_pin()
         self._build_provider_switch(bar)
         bar.bind("<Configure>", lambda e: self._update_title_hint(), add="+")
         self._update_title_hint()
@@ -3455,6 +3473,9 @@ class Overlay:
             (row(self.share_visible, "Shareable"), self.toggle_screen_share),
             (row(self.read_only, "Read-only"), self.toggle_read_only),
             (row(self.orb_pet, "Animated icon"), self.toggle_orb_pet),
+            ("      Auto-hide: " + _auto_hide_label(self.auto_hide_seconds),
+             [(row(s == self.auto_hide_seconds, _auto_hide_label(s)),
+               lambda s=s: self.set_auto_hide(s)) for s in AUTO_HIDE_CHOICES]),
             (self.GEAR_SEP, None),
             ("      Attach files…", self._pick_attachments),
             ("      Past conversations…", self.show_sessions),
@@ -3469,6 +3490,13 @@ class Overlay:
         for lbl, cmd in self._gear_items():
             if cmd is None:          # GEAR_SEP — a divider, not a clickable row
                 m.add_separator()
+            elif isinstance(cmd, list):   # a submenu of (label, command) rows
+                sub = tk.Menu(m, tearoff=0, bg=T["field"], fg=T["text"],
+                              activebackground=T.get("menu_hi", T["accent"]),
+                              activeforeground=T.get("on_menu_hi", T["on_accent"]), bd=0)
+                for sl, sc in cmd:
+                    sub.add_command(label=sl, command=sc)
+                m.add_cascade(label=lbl, menu=sub)
             else:
                 m.add_command(label=lbl, command=cmd)
         try:
@@ -7166,6 +7194,16 @@ class Overlay:
         self.visible = False         # before withdraw: the <FocusIn> it triggers must see "hidden"
         self.root.withdraw()
 
+    def minimize(self):
+        """The title-bar —: hide to the tray, as the hotkey and the tray icon do (withdrawn, so
+        no iconified window or taskbar button is left behind; _show_window restores the look).
+        Without a tray icon nothing on screen would bring it back, so — collapses to the orb as
+        it always has. macOS has no tray icon here, so it keeps the orb too."""
+        if self._tray_up and not IS_MAC:
+            self._hide_window()
+        else:
+            self.toggle_collapse()
+
     def toggle_visible(self):
         # Hidden → always show. Visible → hide whenever the user can SEE the overlay, focused
         # or not. It is always-on-top, so while you work in another app it usually sits in
@@ -7188,7 +7226,7 @@ class Overlay:
         else:
             self._show_window()
 
-    # ── auto-hide (AUTO_HIDE_SECONDS > 0) ──
+    # ── auto-hide (auto_hide_seconds > 0) ──
     def _auto_hide_paused(self):
         """Is the overlay being used right now? Claude replying (or compacting), the pointer
         over any of our windows, or the keyboard in one of them (the overlay, a menu, a
@@ -7215,6 +7253,27 @@ class Overlay:
         self._idle_since = time.monotonic()   # unpinning starts a full countdown
         self._paint_pin()
 
+    def set_auto_hide(self, seconds):
+        """The ⚙ menu's auto-hide choice: applies now, with a full countdown, and is
+        remembered across launches (it then wins over config's AUTO_HIDE_SECONDS)."""
+        self.auto_hide_seconds = seconds
+        _save_state(auto_hide_seconds=seconds)
+        self._idle_since = time.monotonic()
+        self._show_pin()
+        self._update_title_hint()    # the pin takes or frees room on the title row
+
+    def _show_pin(self):
+        b = getattr(self, "pin_btn", None)
+        if b is None:
+            return
+        try:
+            if self.auto_hide_seconds > 0:
+                b.pack(side="right", padx=(0, self.px(6)), after=self.min_btn)
+            else:
+                b.pack_forget()
+        except Exception:
+            pass
+
     def _paint_pin(self):
         b = getattr(self, "pin_btn", None)
         if b is None:
@@ -7225,11 +7284,11 @@ class Overlay:
 
     def _auto_hide_check(self, now=None):
         """One countdown step: it restarts while hidden or in use, and hides the overlay
-        once it has been idle for AUTO_HIDE_SECONDS. The hotkey brings it back."""
+        once it has been idle for auto_hide_seconds. The hotkey brings it back."""
         now = time.monotonic() if now is None else now
-        if not self.visible or self._auto_hide_paused():
+        if self.auto_hide_seconds <= 0 or not self.visible or self._auto_hide_paused():
             self._idle_since = now
-        elif now - self._idle_since >= AUTO_HIDE_SECONDS:
+        elif now - self._idle_since >= self.auto_hide_seconds:
             self._hide_window()
             self._idle_since = now
 
