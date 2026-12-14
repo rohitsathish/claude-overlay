@@ -115,6 +115,7 @@ def test_start_hidden_is_off_by_default():
 def test_hidden_start_skips_the_startup_taskbar_nudge(overlay, monkeypatch):
     # The nudge is a withdraw -> deiconify; on a hidden start it would put the window up.
     calls = []
+    monkeypatch.setattr(co, "IS_MAC", False)          # the Windows branch, on any runner
     monkeypatch.setattr(co, "TASKBAR_BUTTON", True)
     monkeypatch.setattr(overlay, "visible", False)
     monkeypatch.setattr(overlay, "_taskbar_nudge_pending", False)

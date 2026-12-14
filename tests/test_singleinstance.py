@@ -100,3 +100,15 @@ def test_real_mutex_and_event_round_trip():
     got = threading.Event()
     threading.Thread(target=lambda: first.wait_signal() and got.set(), daemon=True).start()
     assert got.wait(5)                        # the running copy hears the second launch
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="real kernel objects are Windows-only")
+def test_no_show_event_means_no_lock_and_the_launch_runs():
+    # Owning the mutex without the event would strand every later launch: they would
+    # signal nothing and exit. So a failed CreateEventW must fail open, before the mutex.
+    api = si._Win32Api()
+    api._k = type("K", (), {"CreateEventW": staticmethod(lambda *a: None),
+                            "CreateMutexW": staticmethod(lambda *a: pytest.fail("mutex taken"))})()
+    with pytest.raises(OSError):
+        api.claim()
+    assert si.SingleInstance(api=api, environ={}).claim() is True

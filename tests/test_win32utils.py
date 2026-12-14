@@ -392,3 +392,28 @@ def test_window_bbox_and_title_on_bogus_hwnd():
 def test_window_is_own_unknown_defaults_true():
     # "Can't tell" must fail SAFE (treated as our own window → never captured).
     assert win32utils.window_is_own(None) is True
+
+
+# ── the tray icon: removal must win over a late add, or quit leaves a ghost icon ──
+
+def test_tray_add_after_remove_is_refused(monkeypatch):
+    import threading
+    ops = []
+    monkeypatch.setattr(win32utils, "_shell_notify", lambda op, nid: ops.append(op) or True)
+    monkeypatch.setattr(win32utils, "_tray_lock", threading.Lock())
+    nid = win32utils._NOTIFYICONDATAW()
+    monkeypatch.setattr(win32utils, "_tray", {"nid": nid, "thread": object()})
+    win32utils.remove_tray_icon()
+    assert ops == [2]                         # NIM_DELETE, synchronously
+    assert win32utils._tray_add(nid) is False  # Explorer's re-add arriving late: refused
+    assert ops == [2]
+
+
+def test_tray_add_while_installed(monkeypatch):
+    import threading
+    ops = []
+    monkeypatch.setattr(win32utils, "_shell_notify", lambda op, nid: ops.append(op) or True)
+    monkeypatch.setattr(win32utils, "_tray_lock", threading.Lock())
+    nid = win32utils._NOTIFYICONDATAW()
+    monkeypatch.setattr(win32utils, "_tray", {"nid": nid})
+    assert win32utils._tray_add(nid) is True and ops == [0]   # NIM_ADD

@@ -55,6 +55,8 @@ class _Win32Api:
         ABANDONED wait still hands us ownership)."""
         k = self._k
         self._event = k.CreateEventW(None, False, False, self._event_name)
+        if not self._event:     # no way to be summoned: owning the lock would strand later
+            raise OSError(self._ctypes.get_last_error(), "CreateEventW failed")   # launches
         self._ctypes.set_last_error(0)     # a new mutex need not clear it
         self._mutex = k.CreateMutexW(None, True, self._mutex_name)
         if not self._mutex:

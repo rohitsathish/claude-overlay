@@ -727,6 +727,24 @@ def window_bbox(hwnd):
 # Callbacks run on THAT thread: they must only set a flag the UI pump reads, as the hotkey's
 # does. Private DLL handles so these argtypes can't disturb the shared _user32 ones.
 _tray = {}   # "hwnd", "nid", "thread" while installed
+_tray_lock = None   # serializes NIM_ADD against NIM_DELETE (set on first install)
+
+
+def _shell_notify(op, nid):
+    """Shell_NotifyIconW, one place, so the add/remove ordering is testable. True on success."""
+    try:
+        return bool(ctypes.WinDLL("shell32").Shell_NotifyIconW(op, ctypes.byref(nid)))
+    except Exception:
+        return False
+
+
+def _tray_add(nid):
+    """NIM_ADD, unless remove_tray_icon already ran: under the lock, so a remove can never
+    land between the check and the add and leave a ghost icon after os._exit."""
+    with _tray_lock:
+        if _tray.get("nid") is not nid:
+            return False
+        return _shell_notify(0, nid)                                  # NIM_ADD
 
 
 class _NOTIFYICONDATAW(ctypes.Structure):
@@ -738,16 +756,20 @@ class _NOTIFYICONDATAW(ctypes.Structure):
                 ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", wt.HICON)]
 
 
-def install_tray_icon(on_toggle, on_quit, is_visible=None, tooltip="Claude Overlay",
-                      icon=APP_ICON):
+def install_tray_icon(on_click, on_show, on_hide, on_quit, is_visible=None,
+                      tooltip="Claude Overlay", icon=APP_ICON):
     """Show the Clawd icon in the notification area until remove_tray_icon(). Left-click
-    calls on_toggle(); right-click offers Show/Hide and Quit. Idempotent; never raises.
-    Returns True once the thread is started (the icon itself appears a moment later)."""
+    calls on_click() (a double-click counts once); right-click offers Show or Hide (by
+    is_visible()) and Quit. Idempotent; never raises. Returns True once the thread is
+    started (the icon itself appears a moment later)."""
+    global _tray_lock
     if sys.platform != "win32" or _tray:
         return bool(_tray)
     import threading
-    _tray["thread"] = threading.Thread(target=_tray_thread, name="tray-icon", daemon=True,
-                                       args=(on_toggle, on_quit, is_visible, tooltip, icon))
+    _tray_lock = _tray_lock or threading.Lock()
+    _tray["thread"] = threading.Thread(
+        target=_tray_thread, name="tray-icon", daemon=True,
+        args=(on_click, on_show, on_hide, on_quit, is_visible, tooltip, icon))
     try:
         _tray["thread"].start()
         return True
@@ -760,29 +782,31 @@ def remove_tray_icon():
     """Take the icon down NOW — synchronously, from the calling thread — so a quit that ends
     in os._exit right after leaves no ghost icon behind (Shell_NotifyIcon identifies it by
     hwnd + id, so any thread may delete it). Then let the tray thread wind down."""
-    nid, hwnd = _tray.get("nid"), _tray.get("hwnd")
-    _tray.clear()
-    try:
+    if _tray_lock is None:
+        return
+    with _tray_lock:
+        nid, hwnd = _tray.get("nid"), _tray.get("hwnd")
+        _tray.clear()
         if nid is not None:
-            ctypes.WinDLL("shell32").Shell_NotifyIconW(2, ctypes.byref(nid))   # NIM_DELETE
+            _shell_notify(2, nid)                                      # NIM_DELETE
+    try:
         if hwnd:
             ctypes.WinDLL("user32").PostMessageW(wt.HWND(hwnd), 0x0010, 0, 0)  # WM_CLOSE
     except Exception:
         pass
 
 
-def _tray_thread(on_toggle, on_quit, is_visible, tooltip, icon):
+def _tray_thread(*args):
     try:
-        _tray_run(on_toggle, on_quit, is_visible, tooltip, icon)
+        _tray_run(*args)
     except Exception:
         pass
     finally:
         _tray.pop("hwnd", None)
 
 
-def _tray_run(on_toggle, on_quit, is_visible, tooltip, icon):
+def _tray_run(on_click, on_show, on_hide, on_quit, is_visible, tooltip, icon):
     u = ctypes.WinDLL("user32", use_last_error=True)
-    sh = ctypes.WinDLL("shell32")
     k = ctypes.WinDLL("kernel32")
     LRESULT = ctypes.c_ssize_t
     WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
@@ -820,18 +844,19 @@ def _tray_run(on_toggle, on_quit, is_visible, tooltip, icon):
     u.LoadIconW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
     u.RegisterWindowMessageW.restype = wt.UINT
     u.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
-    sh.Shell_NotifyIconW.argtypes = [wt.DWORD, ctypes.POINTER(_NOTIFYICONDATAW)]
     k.GetModuleHandleW.restype = wt.HMODULE
     k.GetModuleHandleW.argtypes = [wt.LPCWSTR]
 
     WM_DESTROY, WM_CLOSE, WM_COMMAND, WM_NULL = 0x0002, 0x0010, 0x0111, 0x0000
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_CONTEXTMENU = 0x0202, 0x0205, 0x007B
+    WM_LBUTTONUP, WM_LBUTTONDBLCLK = 0x0202, 0x0203
+    WM_RBUTTONUP, WM_CONTEXTMENU = 0x0205, 0x007B
     WM_TRAY = 0x8000 + 1                                            # WM_APP + 1
-    NIM_ADD, NIM_DELETE = 0, 2
+    NIM_DELETE = 2
     NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
     MF_STRING, MF_SEPARATOR = 0x0, 0x800
     TPM_RIGHTBUTTON, TPM_RETURNCMD, TPM_NONOTIFY = 0x2, 0x100, 0x80
     ID_TOGGLE, ID_QUIT = 1, 2
+    dbl = [False]    # a double-click is DOWN UP DBLCLK UP: the second UP must not toggle back
     # Explorer restarting (a crash, an update) drops every tray icon and broadcasts this so
     # apps can put theirs back. A top-level (not message-only) window is needed to hear it.
     taskbar_created = u.RegisterWindowMessageW("TaskbarCreated")
@@ -848,7 +873,7 @@ def _tray_run(on_toggle, on_quit, is_visible, tooltip, icon):
             shown = bool(is_visible()) if is_visible else None
         except Exception:
             shown = None
-        label = "Show/Hide" if shown is None else ("Hide" if shown else "Show")
+        label = "Show" if not shown else "Hide"
         hm = u.CreatePopupMenu()
         u.AppendMenuW(hm, MF_STRING, ID_TOGGLE, label)
         u.AppendMenuW(hm, MF_SEPARATOR, 0, None)
@@ -861,7 +886,7 @@ def _tray_run(on_toggle, on_quit, is_visible, tooltip, icon):
         u.PostMessageW(hwnd, WM_NULL, 0, 0)
         u.DestroyMenu(hm)
         if cmd == ID_TOGGLE:
-            call(on_toggle)
+            call(on_hide if shown else on_show)
         elif cmd == ID_QUIT:
             call(on_quit)
 
@@ -869,13 +894,17 @@ def _tray_run(on_toggle, on_quit, is_visible, tooltip, icon):
         try:
             if msg == WM_TRAY:
                 ev = lparam & 0xFFFF
-                if ev == WM_LBUTTONUP:
-                    call(on_toggle)
+                if ev == WM_LBUTTONDBLCLK:
+                    dbl[0] = True
+                elif ev == WM_LBUTTONUP:
+                    if not dbl[0]:
+                        call(on_click)
+                    dbl[0] = False
                 elif ev in (WM_RBUTTONUP, WM_CONTEXTMENU):
                     menu(hwnd)
                 return 0
             if msg == taskbar_created and taskbar_created and "nid" in _tray:
-                sh.Shell_NotifyIconW(NIM_ADD, ctypes.byref(_tray["nid"]))
+                _tray_add(_tray["nid"])        # Explorer came (back) up: put the icon back
                 return 0
             if msg == WM_CLOSE:
                 u.DestroyWindow(hwnd)
@@ -906,14 +935,18 @@ def _tray_run(on_toggle, on_quit, is_visible, tooltip, icon):
                                  u.GetSystemMetrics(50) or 16, 0x10)          # SM_CXSMICON..
     if not nid.hIcon:
         nid.hIcon = u.LoadIconW(None, ctypes.c_void_p(32512))                 # IDI_APPLICATION
-    if "thread" not in _tray:              # removed while we were starting up
-        u.DestroyWindow(hwnd)
-        return
-    _tray.update(hwnd=hwnd, nid=nid)
-    sh.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
+    with _tray_lock:
+        if "thread" not in _tray:          # removed while we were starting up
+            u.DestroyWindow(hwnd)
+            return
+        _tray.update(hwnd=hwnd, nid=nid)
+    # May fail at sign-in, before Explorer's tray exists; TaskbarCreated then adds it.
+    _tray_add(nid)
     msg = wt.MSG()
     while u.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         u.TranslateMessage(ctypes.byref(msg))
         u.DispatchMessageW(ctypes.byref(msg))
-    if _tray.get("hwnd") == hwnd:          # loop ended without remove_tray_icon (unlikely)
-        sh.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+    with _tray_lock:
+        if _tray.get("hwnd") == hwnd:      # loop ended without remove_tray_icon (unlikely)
+            _tray.clear()
+            _shell_notify(NIM_DELETE, nid)

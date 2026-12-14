@@ -809,6 +809,7 @@ class Overlay:
         self.expanded = True
         self._toggle_request = False
         self._show_request = False        # a second launch asked us to come forward (singleinstance)
+        self._hide_request = False        # the tray menu's Hide (set off the UI thread)
         self._quit_request = False        # the tray menu's Quit (set off the UI thread)
         self._hotkey_last = 0.0           # monotonic time of the last hotkey callback (repeat filter)
         self._idle_since = time.monotonic()   # auto-hide countdown start (AUTO_HIDE_SECONDS)
@@ -2028,15 +2029,20 @@ class Overlay:
     def _install_tray_icon(self):
         """Windows notification-area icon, up for the life of the process: with the window
         hidden (START_HIDDEN, auto-hide) it is the only sign the overlay is running. Its
-        callbacks run on the tray thread, so they only set flags _poll reads — a click takes
-        the hotkey's path (repeat filter included, which also swallows a double-click's
-        second click). macOS has its menu-bar item instead (_install_taskbar_button)."""
+        callbacks run on the tray thread, so they only set flags _poll reads. A click does what
+        the hotkey does (toggle_visible); the menu's Show / Hide do exactly what they say.
+        macOS has its menu-bar item instead (_install_taskbar_button)."""
         if IS_MAC or not TRAY_ICON:
             return
-        install_tray_icon(self._hotkey_fired, lambda: setattr(self, "_quit_request", True),
+        flag = lambda name: (lambda: setattr(self, name, True))
+        install_tray_icon(on_click=flag("_toggle_request"), on_show=flag("_show_request"),
+                          on_hide=flag("_hide_request"), on_quit=flag("_quit_request"),
                           is_visible=lambda: self.visible, tooltip="Claude Overlay")
 
     def _after_taskbar_show(self, geo=None):
+        if not self.visible:            # hidden in the 10 ms gap (tray, hotkey): stay hidden,
+            self._taskbar_nudge_pending = True   # and stamp the style on the next show
+            return
         try:
             self.root.deiconify()
             self.root.overrideredirect(True)        # deiconify can re-add decorations → strip them
@@ -6806,7 +6812,7 @@ class Overlay:
         finally:
             if mac_unhide:
                 mac_unhide()
-            if do_hide:
+            if do_hide and self.visible:   # a hide during the update() pump must stick
                 self.root.deiconify()
                 self.root.overrideredirect(True)
                 self.root.geometry(geo)
@@ -8254,6 +8260,12 @@ class Overlay:
                 self._show_request = False
                 try:
                     self._show_window()
+                except Exception:
+                    pass
+            if self._hide_request:
+                self._hide_request = False
+                try:
+                    self._hide_window()
                 except Exception:
                     pass
             while handled < 400 and time.monotonic() < deadline:
