@@ -609,6 +609,24 @@ _CODEX_EFFORT_LABELS = {"none": "None", "minimal": "Minimal", "low": "Low", "med
                         "high": "High", "xhigh": "Extra high", "max": "Max", "ultra": "Ultra"}
 
 
+def _model_state_key(provider):
+    """Where the model picked from the statusline menu is remembered, per agent."""
+    return "codex_model" if provider == "codex" else "model"
+
+
+def _startup_model(provider="claude"):
+    """The model picked from the statusline menu last time, so a relaunch keeps it rather
+    than going back to the configured MODEL / CODEX_MODEL (which only seeds the first
+    launch). Claude's is honoured only if the menu still offers it; Codex's list arrives
+    from the CLI after launch, so any plausible model id is passed on and Codex vets it."""
+    saved = _load_state().get(_model_state_key(provider))
+    if not isinstance(saved, str) or not saved or len(saved) > 100:
+        return None
+    if provider == "codex":
+        return saved if re.fullmatch(r"[\w.:\[\]/-]+", saved) else None
+    return saved if saved in {v for _, v in MODELS} else None
+
+
 def _startup_effort(provider="claude"):
     """The effort to LAUNCH the worker with: the remembered ⚡ choice — a deliberate user
     choice, like Read-only and Window-only — over the config default, which seeds the
@@ -815,7 +833,8 @@ class Overlay:
         self._idle_since = time.monotonic()   # auto-hide countdown start (AUTO_HIDE_SECONDS)
         self._taskbar_nudge_pending = False   # started hidden: taskbar style not yet stamped
         self._model = None
-        self._chosen_model = None   # the model the user picked this session (menu value), if any
+        self._chosen_model = _startup_model(self.provider)   # the model picked from the menu
+                                    # (remembered across launches), if any
         self._resume_started = None # monotonic time a Resume click went to the worker, until it lands
         self._ctx_pct = None
         self._ctx_tokens = None         # absolute context size, for pricing a would-be /compact
@@ -1078,6 +1097,8 @@ class Overlay:
             self.root.update()
             self.worker = self._make_worker(self._launch_mode)
             self.worker.start()
+            if self._chosen_model:           # the remembered menu pick, over the configured model
+                self.worker.set_model(self._chosen_model)
         finally:
             if not IS_MAC:
                 self.root.attributes("-disabled", False)
@@ -1254,7 +1275,7 @@ class Overlay:
             self.provider = target
             self.effort = _startup_effort(target)
             self._model = None
-            self._chosen_model = None      # the other agent's models are a different list
+            self._chosen_model = _startup_model(target)   # each agent remembers its own pick
             self._quota = self._quota_polled = self._quota_said = None
             self._ring_explained = target in told
             self._codex_models = []
@@ -1273,6 +1294,8 @@ class Overlay:
             _save_state(provider=target)
             self.worker = self._make_worker("plan" if self.read_only else self._full_mode)
             self.worker.start()
+            if self._chosen_model:
+                self.worker.set_model(self._chosen_model)
             self._set_busy(False)
             self._intro()
             self._maybe_offer_resume()
@@ -8068,6 +8091,7 @@ class Overlay:
             return
         self._set_status("switching model…")
         self._chosen_model = val            # a worker restarted for a CLI update gets it back
+        _save_state(**{_model_state_key(self.provider): val})   # and so does the next launch
         self.worker.set_model(val)
 
     # ── ⚡ effort switcher (statusline) ──
