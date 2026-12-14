@@ -835,6 +835,7 @@ class Overlay:
         self._model = None
         self._chosen_model = _startup_model(self.provider)   # the model picked from the menu
                                     # (remembered across launches), if any
+        self._pending_model = None  # Codex: a remembered pick held until model/list confirms it
         self._resume_started = None # monotonic time a Resume click went to the worker, until it lands
         self._ctx_pct = None
         self._ctx_tokens = None         # absolute context size, for pricing a would-be /compact
@@ -1097,8 +1098,7 @@ class Overlay:
             self.root.update()
             self.worker = self._make_worker(self._launch_mode)
             self.worker.start()
-            if self._chosen_model:           # the remembered menu pick, over the configured model
-                self.worker.set_model(self._chosen_model)
+            self._apply_remembered_model()   # the remembered menu pick, over the configured model
         finally:
             if not IS_MAC:
                 self.root.attributes("-disabled", False)
@@ -1276,6 +1276,7 @@ class Overlay:
             self.effort = _startup_effort(target)
             self._model = None
             self._chosen_model = _startup_model(target)   # each agent remembers its own pick
+            self._pending_model = None
             self._quota = self._quota_polled = self._quota_said = None
             self._ring_explained = target in told
             self._codex_models = []
@@ -1294,8 +1295,7 @@ class Overlay:
             _save_state(provider=target)
             self.worker = self._make_worker("plan" if self.read_only else self._full_mode)
             self.worker.start()
-            if self._chosen_model:
-                self.worker.set_model(self._chosen_model)
+            self._apply_remembered_model()
             self._set_busy(False)
             self._intro()
             self._maybe_offer_resume()
@@ -8084,6 +8084,18 @@ class Overlay:
         finally:
             m.grab_release()
 
+    def _apply_remembered_model(self):
+        """Re-apply the model remembered from the menu to a just-started worker. Claude's was
+        vetted against the menu at load. Codex's is held until its model/list arrives: a model
+        Codex no longer offers would fail every send, and switching before the list is known
+        would skip the worker's effort compatibility check (see the codex_models event)."""
+        if not self._chosen_model:
+            return
+        if self.provider == "codex":
+            self._pending_model, self._chosen_model = self._chosen_model, None
+            return
+        self.worker.set_model(self._chosen_model)
+
     def _switch_model(self, val):
         if self.busy and self.provider == "claude":   # mid-stream is undefined against the
                                                        # SDK — defer. Codex applies it next turn.
@@ -8391,6 +8403,13 @@ class Overlay:
                 self._maybe_explain_ring()
         elif kind == "codex_models":
             self._codex_models = [m for m in (payload or []) if isinstance(m, dict)]
+            pending, self._pending_model = self._pending_model, None
+            if pending and self.provider == "codex":
+                if pending in {m.get("id") for m in self._codex_models}:
+                    self._chosen_model = pending
+                    self.worker.set_model(pending)
+                else:                        # retired or renamed: forget it, keep the configured one
+                    _save_state(**{_model_state_key("codex"): None})
             self._refresh_statusline()
         elif kind == "codex_auth":
             ok = bool((payload or {}).get("ok"))

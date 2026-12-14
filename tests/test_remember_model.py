@@ -56,3 +56,32 @@ def test_a_menu_pick_is_saved_for_the_next_launch(overlay, tmp_path, monkeypatch
         assert ("set_model", ("sonnet",)) in overlay.worker.calls
     finally:
         overlay.busy, overlay._chosen_model = busy, chosen
+
+
+@pytest.fixture
+def codex(overlay, tmp_path, monkeypatch):
+    overlay.switch_provider("codex", force=True)
+    overlay.worker.calls.clear()
+    yield overlay
+    overlay._pending_model = None
+    overlay.switch_provider("claude", force=True)
+
+
+def test_a_remembered_codex_pick_waits_for_the_model_list(codex, tmp_path, monkeypatch):
+    _state(tmp_path, monkeypatch, codex_model="gpt-terra")
+    codex._chosen_model = co._startup_model("codex")
+    codex._apply_remembered_model()
+    assert not [c for c in codex.worker.calls if c[0] == "set_model"]
+    codex._handle("codex_models", [{"id": "gpt-terra", "label": "Terra", "efforts": ["medium"]}])
+    assert ("set_model", ("gpt-terra",)) in codex.worker.calls
+    assert codex._chosen_model == "gpt-terra"
+
+
+def test_a_codex_pick_no_longer_offered_is_forgotten(codex, tmp_path, monkeypatch):
+    p = _state(tmp_path, monkeypatch, codex_model="gpt-retired")
+    codex._chosen_model = co._startup_model("codex")
+    codex._apply_remembered_model()
+    codex._handle("codex_models", [{"id": "gpt-terra", "label": "Terra", "efforts": ["medium"]}])
+    assert not [c for c in codex.worker.calls if c[0] == "set_model"]
+    assert json.loads(p.read_text("utf-8"))["codex_model"] is None
+    assert co._startup_model("codex") is None
