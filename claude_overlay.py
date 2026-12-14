@@ -165,6 +165,7 @@ try:
     import modelresolve
     import orbpet
     import sessions
+    import singleinstance
     import telemetry
     import usage
 except Exception as _e:
@@ -807,6 +808,8 @@ class Overlay:
         self.visible = True
         self.expanded = True
         self._toggle_request = False
+        self._show_request = False        # a second launch asked us to come forward (singleinstance)
+        self._quit_request = False        # the tray menu's Quit (set off the UI thread)
         self._hotkey_last = 0.0           # monotonic time of the last hotkey callback (repeat filter)
         self._idle_since = time.monotonic()   # auto-hide countdown start (AUTO_HIDE_SECONDS)
         self._taskbar_nudge_pending = False   # started hidden: taskbar style not yet stamped
@@ -1087,6 +1090,7 @@ class Overlay:
         self.root.after(170, self._apply_region)
         self.root.after(180, self._apply_share_visibility)
         self.root.after(220, self._install_taskbar_button)
+        self.root.after(240, self._install_tray_icon)
         self.root.after(1200, self._check_for_update)
         self.root.after(1500, self._check_cli_update)
         self.root.after(1800, self._ping_telemetry)   # last of the three launch pings, and the
@@ -2020,6 +2024,17 @@ class Overlay:
             self.root.after(10, lambda: self._after_taskbar_show(geo))
         except Exception:
             pass
+
+    def _install_tray_icon(self):
+        """Windows notification-area icon, up for the life of the process: with the window
+        hidden (START_HIDDEN, auto-hide) it is the only sign the overlay is running. Its
+        callbacks run on the tray thread, so they only set flags _poll reads — a click takes
+        the hotkey's path (repeat filter included, which also swallows a double-click's
+        second click). macOS has its menu-bar item instead (_install_taskbar_button)."""
+        if IS_MAC or not TRAY_ICON:
+            return
+        install_tray_icon(self._hotkey_fired, lambda: setattr(self, "_quit_request", True),
+                          is_visible=lambda: self.visible, tooltip="Claude Overlay")
 
     def _after_taskbar_show(self, geo=None):
         try:
@@ -8227,10 +8242,18 @@ class Overlay:
                     pass
 
         try:
+            if self._quit_request:
+                self.quit()                    # ends in os._exit; nothing below runs
             if self._toggle_request:
                 self._toggle_request = False
                 try:
                     self.toggle_visible()
+                except Exception:
+                    pass
+            if self._show_request:
+                self._show_request = False
+                try:
+                    self._show_window()
                 except Exception:
                     pass
             while handled < 400 and time.monotonic() < deadline:
@@ -8701,6 +8724,8 @@ class Overlay:
             pass
         if IS_MAC:
             remove_status_item()
+        else:
+            remove_tray_icon()           # now, before os._exit: no ghost icon left behind
         try:
             self.worker.interrupt()      # stop any in-flight turn so it can close cleanly
         except Exception:
@@ -8815,12 +8840,23 @@ if __name__ == "__main__":
     # in, so a failure would otherwise be invisible (see crashreport). The guard writes
     # the traceback to %LOCALAPPDATA%\claude-overlay\crash.log and puts it on screen.
     with crashreport.guard("starting up", __version__):
+        # One overlay per session: a second launch (the sign-in task, a double-click, the
+        # shortcut) brings the hidden one forward instead of opening a twin. First, so a
+        # second launch exits before it starts anything else.
+        _instance = singleinstance.SingleInstance(enabled=SINGLE_INSTANCE and not IS_MAC)
+        if not _instance.claim():
+            if not START_HIDDEN:       # a sign-in launch just steps aside; it never pops it up
+                _instance.signal_running()
+            dbg("startup", "already running, exiting")
+            sys.exit(0)
         set_dpi_awareness()
         set_app_user_model_id()   # before any window, so the taskbar uses our icon
         _selfheal_taskbar_shortcut()
         _remember_interpreter()    # __main__ only: a pytest import must never cache the
                                    # console python.exe it runs under as the app's launcher
         try:
-            Overlay().run()
+            _ov = Overlay()
+            _instance.listen(lambda: setattr(_ov, "_show_request", True))
+            _ov.run()
         except KeyboardInterrupt:
             sys.exit(0)

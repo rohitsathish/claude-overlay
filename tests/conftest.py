@@ -158,6 +158,7 @@ def _overlay_singleton():
     # switch tests must not depend on it. Tests of the missing-CLI path patch it per test.
     mp.setattr(co.Overlay, "_cli_available", lambda self, provider: True)
     mp.setattr(co.Overlay, "_register_hotkey", lambda self: None)
+    mp.setattr(co.Overlay, "_install_tray_icon", lambda self: None)   # no real tray icon
     mp.setattr(co.Overlay, "_check_for_update", lambda self: None)
     # No usage-endpoint polling: the suite must not reach the network, and must not read
     # this machine's real OAuth token. The Overlay still BUILDS its Poller, so the wiring

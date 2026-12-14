@@ -28,7 +28,7 @@ Overridable: `WORKING_DIR`, `MODEL`, `MODEL_MENU_FILTER`, `QUEUE_MESSAGES`, `EFF
 `TELEMETRY_URL`,
 `AUTO_SCREENSHOT_DEFAULT`, `SHOT_SCOPE`,
 `SHOT_FORMAT`, `SHOT_JPEG_QUALITY`, `SHOT_DEDUPE_BITS`, `HIDE_SCREENSHOT_TOOL`, `THEME`,
-`SHOW_IN_SCREEN_SHARE_DEFAULT`, `TASKBAR_BUTTON`, `HOTKEY`, `WINDOW_ALPHA`,
+`SHOW_IN_SCREEN_SHARE_DEFAULT`, `TASKBAR_BUTTON`, `TRAY_ICON`, `SINGLE_INSTANCE`, `HOTKEY`, `WINDOW_ALPHA`,
 `CORNER_RADIUS`, `ORB_SIZE`, `FONT_SANS` / `FONT_SERIF` / `FONT_MONO`, and for Codex mode
 `CODEX_MODEL`, `CODEX_EFFORT`, `CODEX_SANDBOX`, `CODEX_APPROVALS_REVIEWER`.
 
@@ -93,6 +93,12 @@ The settings themselves:
 - `TASKBAR_BUTTON` — `True` (default) gives the frameless window a real, clickable
   Windows taskbar button (on a Mac: the Clawd icon in the menu bar); `False` for the pure
   no-taskbar floating overlay.
+- `TRAY_ICON` (or `CLAUDE_OVERLAY_TRAY_ICON`) — Windows: `True` (default) keeps the Clawd
+  icon in the notification area while the app runs, even when the window is hidden. Click
+  it to show or hide the overlay; right-click for Show/Hide and Quit.
+- `SINGLE_INSTANCE` (or `CLAUDE_OVERLAY_SINGLE_INSTANCE`) — Windows: `True` (default) makes
+  a second launch bring the running overlay forward and exit. `False` allows several
+  overlays at once.
 - `SKILLS` — which Agent SDK skills to expose: `"all"`, a list of names, or `None`.
 - `STRICT_MCP_CONFIG` — `True` (default) keeps the overlay lean by **not** inheriting
   the MCP servers from your `~/.claude` config; set `False` to expose them here

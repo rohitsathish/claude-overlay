@@ -45,7 +45,10 @@ def _isolated_env(tmp, cfg):
     env.update(CLAUDE_OVERLAY_CONFIG=cfg, LOCALAPPDATA=tmp,
                CLAUDE_CONFIG_DIR=os.path.join(tmp, "claude-config"),
                CODEX_HOME=os.path.join(tmp, "codex-home"),
-               DO_NOT_TRACK="1", PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+               DO_NOT_TRACK="1", PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
+               # An overlay already running in this session would make the one under test
+               # hand off to it and exit, which reads as a failed launch.
+               CLAUDE_OVERLAY_SINGLE_INSTANCE="0")
     return env
 
 

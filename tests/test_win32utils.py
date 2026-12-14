@@ -221,8 +221,8 @@ class _FakePopen:
 def test_relaunch_overlay_spawns_detached_child(tmp_path, monkeypatch):
     rec = {}
 
-    def fake_popen(args, cwd=None, creationflags=0):
-        rec.update(args=args, cwd=cwd, flags=creationflags)
+    def fake_popen(args, cwd=None, creationflags=0, env=None):
+        rec.update(args=args, cwd=cwd, flags=creationflags, env=env)
         return _FakePopen(4321)
 
     monkeypatch.setattr(win32utils, "_pythonw_exe", lambda: r"C:\py\pythonw.exe")
@@ -234,6 +234,9 @@ def test_relaunch_overlay_spawns_detached_child(tmp_path, monkeypatch):
     # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP so quitting this instance can't kill the child.
     assert rec["flags"] == (0x00000008 | 0x00000200)
     assert rec["cwd"] == os.path.dirname(os.path.abspath(script))
+    # The single-instance hand-off: the child waits for this copy to quit instead of
+    # deferring to it as "already running".
+    assert rec["env"]["CLAUDE_OVERLAY_HANDOFF"] == "1"
 
 
 def test_relaunch_overlay_raises_without_interpreter(monkeypatch):

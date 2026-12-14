@@ -557,3 +557,24 @@ class TestUserConfig:
         assert c.PERMISSION_MODE == "bypassPermissions"
         warning = next(w for w in c.USER_CONFIG_WARNINGS if "PERMISSIONS_MODE" in w)
         assert "PERMISSION_MODE" in warning and "did you mean" in warning
+
+    @pytest.mark.parametrize("key", ["TRAY_ICON", "SINGLE_INSTANCE"])
+    def test_tray_and_single_instance_default_on_and_can_be_turned_off(self, load_cfg, key):
+        assert getattr(config, key) is True
+        c = load_cfg({key: False})
+        assert getattr(c, key) is False and c.USER_CONFIG_WARNINGS == []
+
+    @pytest.mark.parametrize("key", ["TRAY_ICON", "SINGLE_INSTANCE"])
+    def test_tray_and_single_instance_take_json_booleans_only(self, load_cfg, key):
+        c = load_cfg({key: "false"})                        # a string is a typo, not False
+        assert getattr(c, key) is True
+        assert any(key in w for w in c.USER_CONFIG_WARNINGS)
+
+    @pytest.mark.parametrize("key", ["TRAY_ICON", "SINGLE_INSTANCE"])
+    def test_tray_and_single_instance_env_beats_file(self, load_cfg, monkeypatch, key):
+        env = f"CLAUDE_OVERLAY_{key}"
+        monkeypatch.setenv(env, "0")
+        try:
+            assert getattr(load_cfg({key: True}), key) is False
+        finally:
+            monkeypatch.delenv(env, raising=False)

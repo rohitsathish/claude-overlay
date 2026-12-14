@@ -301,6 +301,12 @@ TASKBAR_BUTTON = True            # show a real, clickable Windows taskbar button
                                  # (overrideredirect) window gets NO taskbar button by default;
                                  # this forces one via WS_EX_APPWINDOW. False → the pure
                                  # no-taskbar floating overlay (original behaviour).
+TRAY_ICON = _env_bool("CLAUDE_OVERLAY_TRAY_ICON", True)   # Windows: the Clawd icon in the
+                                 # notification area for as long as the app runs, hidden or
+                                 # not. Click toggles the window; right-click → Show/Hide, Quit.
+SINGLE_INSTANCE = _env_bool("CLAUDE_OVERLAY_SINGLE_INSTANCE", True)   # Windows: a second
+                                 # launch brings the running overlay forward and exits instead
+                                 # of opening another one. False → several overlays at once.
 APP_ICON = "claude_overlay_2.ico"  # window + taskbar icon (Clawd). Path is relative to this
                                  # script (or absolute). "" → no custom icon (Tk default).
 APP_ID = "shengyanlin.claude-overlay"  # explicit Windows AppUserModelID. Without it a pythonw
@@ -826,6 +832,8 @@ _USER_CONFIG_KEYS = {
     "THEME": _v_choice("light", "dark"),
     "SHOW_IN_SCREEN_SHARE_DEFAULT": _v_bool,
     "TASKBAR_BUTTON": _v_bool,
+    "TRAY_ICON": _v_bool,
+    "SINGLE_INSTANCE": _v_bool,
     "HOTKEY": _v_str,
     "AUTO_HIDE_SECONDS": _v_num(0, 3600, int),
     "START_HIDDEN": _v_bool,
@@ -849,6 +857,8 @@ _ENV_BEATS_JSON = {
     "CLI_AUTO_UPDATE": "CLAUDE_OVERLAY_CLI_AUTO_UPDATE",
     "OVERLAY_AUTO_UPDATE": "CLAUDE_OVERLAY_AUTO_UPDATE",
     "START_HIDDEN": "CLAUDE_OVERLAY_START_HIDDEN",
+    "TRAY_ICON": "CLAUDE_OVERLAY_TRAY_ICON",
+    "SINGLE_INSTANCE": "CLAUDE_OVERLAY_SINGLE_INSTANCE",
     "TELEMETRY": "CLAUDE_OVERLAY_TELEMETRY",
     "TELEMETRY_URL": "CLAUDE_OVERLAY_TELEMETRY_URL",
 }
