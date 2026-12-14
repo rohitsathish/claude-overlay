@@ -417,3 +417,14 @@ def test_tray_add_while_installed(monkeypatch):
     nid = win32utils._NOTIFYICONDATAW()
     monkeypatch.setattr(win32utils, "_tray", {"nid": nid})
     assert win32utils._tray_add(nid) is True and ops == [0]   # NIM_ADD
+    assert win32utils.tray_icon_shown() is True
+
+
+def test_tray_icon_not_shown_until_the_shell_takes_it(monkeypatch):
+    # A started tray thread is not an icon: a failed NIM_ADD leaves nothing to restore from.
+    import threading
+    monkeypatch.setattr(win32utils, "_shell_notify", lambda op, nid: False)
+    monkeypatch.setattr(win32utils, "_tray_lock", threading.Lock())
+    nid = win32utils._NOTIFYICONDATAW()
+    monkeypatch.setattr(win32utils, "_tray", {"nid": nid, "thread": object()})
+    assert win32utils._tray_add(nid) is False and win32utils.tray_icon_shown() is False

@@ -647,7 +647,9 @@ AUTO_HIDE_CHOICES = (0, 10, 20, 30, 60, 120, 300)
 
 
 def _auto_hide_label(seconds):
-    return "Off" if not seconds else f"{seconds} s" if seconds < 60 else f"{seconds // 60} min"
+    if not seconds:
+        return "Off"
+    return f"{seconds // 60} min" if seconds % 60 == 0 else f"{seconds} s"   # config may say 90
 
 
 def _startup_auto_hide():
@@ -849,7 +851,6 @@ class Overlay:
         self._quit_request = False        # the tray menu's Quit (set off the UI thread)
         self._hotkey_last = 0.0           # monotonic time of the last hotkey callback (repeat filter)
         self._idle_since = time.monotonic()   # auto-hide countdown start (auto_hide_seconds)
-        self._tray_up = False             # the tray icon is installed: the title-bar — hides to it
         self._taskbar_nudge_pending = False   # started hidden: taskbar style not yet stamped
         self._model = None
         self._chosen_model = _startup_model(self.provider)   # the model picked from the menu
@@ -2076,10 +2077,9 @@ class Overlay:
         if IS_MAC or not TRAY_ICON:
             return
         flag = lambda name: (lambda: setattr(self, name, True))
-        self._tray_up = bool(install_tray_icon(
-            on_click=flag("_toggle_request"), on_show=flag("_show_request"),
-            on_hide=flag("_hide_request"), on_quit=flag("_quit_request"),
-            is_visible=lambda: self.visible, tooltip="Claude Overlay"))
+        install_tray_icon(on_click=flag("_toggle_request"), on_show=flag("_show_request"),
+                          on_hide=flag("_hide_request"), on_quit=flag("_quit_request"),
+                          is_visible=lambda: self.visible, tooltip="Claude Overlay")
 
     def _after_taskbar_show(self, geo=None):
         if not self.visible:            # hidden in the 10 ms gap (tray, hotkey): stay hidden,
@@ -7197,9 +7197,10 @@ class Overlay:
     def minimize(self):
         """The title-bar —: hide to the tray, as the hotkey and the tray icon do (withdrawn, so
         no iconified window or taskbar button is left behind; _show_window restores the look).
-        Without a tray icon nothing on screen would bring it back, so — collapses to the orb as
-        it always has. macOS has no tray icon here, so it keeps the orb too."""
-        if self._tray_up and not IS_MAC:
+        Without a tray icon in the notification area (TRAY_ICON off, or the shell refused it)
+        nothing on screen would bring it back, so — collapses to the orb as it always has.
+        macOS has no tray icon here, so it keeps the orb too."""
+        if not IS_MAC and tray_icon_shown():
             self._hide_window()
         else:
             self.toggle_collapse()

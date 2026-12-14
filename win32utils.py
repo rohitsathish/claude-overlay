@@ -726,7 +726,7 @@ def window_bbox(hwnd):
 # its own hidden window and message loop, so it keeps working while Tk's window is withdrawn.
 # Callbacks run on THAT thread: they must only set a flag the UI pump reads, as the hotkey's
 # does. Private DLL handles so these argtypes can't disturb the shared _user32 ones.
-_tray = {}   # "hwnd", "nid", "thread" while installed
+_tray = {}   # "hwnd", "nid", "thread" while installed; "shown" once the shell took the icon
 _tray_lock = None   # serializes NIM_ADD against NIM_DELETE (set on first install)
 
 
@@ -744,7 +744,16 @@ def _tray_add(nid):
     with _tray_lock:
         if _tray.get("nid") is not nid:
             return False
-        return _shell_notify(0, nid)                                  # NIM_ADD
+        ok = _shell_notify(0, nid)                                    # NIM_ADD
+        if ok:
+            _tray["shown"] = True
+        return ok
+
+
+def tray_icon_shown():
+    """Has the shell actually taken our icon? A started tray thread isn't enough: its window
+    or the NIM_ADD can fail, and then there is no icon to click the overlay back from."""
+    return bool(_tray.get("shown"))
 
 
 class _NOTIFYICONDATAW(ctypes.Structure):

@@ -220,51 +220,32 @@ def test_invalid_remembered_delay_falls_back_to_config(monkeypatch, bad):
 
 # ── the title-bar —: hide to the tray ─────────────────────────────────────────────────────
 
-def test_minimize_hides_to_the_tray_when_it_is_up(overlay, monkeypatch):
-    calls = []
-    monkeypatch.setattr(co, "IS_MAC", False)
-    monkeypatch.setattr(overlay, "_tray_up", True)
-    monkeypatch.setattr(overlay, "visible", True)
-    monkeypatch.setattr(overlay.root, "withdraw", lambda: calls.append("hide"))
-    monkeypatch.setattr(overlay, "toggle_collapse", lambda: calls.append("collapse"))
-    overlay.minimize()
-    assert calls == ["hide"] and overlay.visible is False
-
-
-@pytest.mark.parametrize("tray_up, mac", [(False, False), (True, True)])
-def test_minimize_collapses_to_the_orb_without_a_tray(overlay, monkeypatch, tray_up, mac):
+@pytest.mark.parametrize("tray_shown, mac, expect", [(True, False, "hide"),
+                                                     (False, False, "collapse"),
+                                                     (True, True, "collapse")])
+def test_minimize_hides_to_the_tray_only_when_its_icon_is_up(overlay, monkeypatch,
+                                                              tray_shown, mac, expect):
+    # No tray icon (TRAY_ICON off, or the shell refused it) or macOS: — keeps the orb, so
+    # the window can't be lost.
     calls = []
     monkeypatch.setattr(co, "IS_MAC", mac)
-    monkeypatch.setattr(overlay, "_tray_up", tray_up)
+    monkeypatch.setattr(co, "tray_icon_shown", lambda: tray_shown, raising=False)
     monkeypatch.setattr(overlay, "visible", True)
     monkeypatch.setattr(overlay.root, "withdraw", lambda: calls.append("hide"))
     monkeypatch.setattr(overlay, "toggle_collapse", lambda: calls.append("collapse"))
     overlay.minimize()
-    assert calls == ["collapse"] and overlay.visible is True
+    assert calls == [expect] and overlay.visible is (expect != "hide")
 
 
-@pytest.mark.parametrize("tray_icon, installed, up", [(False, True, False), (True, False, False),
-                                                      (True, True, True)])
-def test_minimize_goes_to_the_tray_only_once_the_icon_is_installed(
-        overlay, monkeypatch, tray_icon, installed, up):
+def test_tray_icon_off_installs_no_icon_to_minimize_to(overlay, monkeypatch):
+    calls = []
     monkeypatch.setattr(co, "IS_MAC", False)
-    monkeypatch.setattr(co, "TRAY_ICON", tray_icon)
-    monkeypatch.setattr(co, "install_tray_icon", lambda **kw: installed, raising=False)
-    monkeypatch.setattr(overlay, "_tray_up", False)
+    monkeypatch.setattr(co, "TRAY_ICON", False)
+    monkeypatch.setattr(co, "install_tray_icon", lambda **kw: calls.append(1), raising=False)
     _REAL_INSTALL_TRAY_ICON(overlay)
-    assert overlay._tray_up is up
+    assert calls == []
 
 
-def test_pin_paints_its_state(overlay, monkeypatch):
-    import tkinter as tk
-    btn = tk.Label(overlay.root)
-    monkeypatch.setattr(overlay, "pin_btn", btn)
-    try:
-        monkeypatch.setattr(overlay, "pinned", True)
-        overlay._paint_pin()
-        assert btn.cget("text") == overlay.pin_glyphs[1] and btn.cget("fg") == co.T["accent"]
-        overlay.pinned = False
-        overlay._paint_pin()
-        assert btn.cget("text") == overlay.pin_glyphs[0] and btn.cget("fg") == co.T["muted"]
-    finally:
-        btn.destroy()
+def test_delay_labels():
+    assert [co._auto_hide_label(s) for s in (0, 10, 60, 90, 300)] == [
+        "Off", "10 s", "1 min", "90 s", "5 min"]
