@@ -25,7 +25,7 @@ Overridable: `WORKING_DIR`, `MODEL`, `MODEL_MENU_FILTER`, `QUEUE_MESSAGES`, `EFF
 `PERMISSION_MODE`,
 `SKILLS`, `STRICT_MCP_CONFIG`, `CLI_UPDATE_CHECK`, `CLI_AUTO_UPDATE`, `OVERLAY_AUTO_UPDATE`,
 `TELEMETRY`,
-`TELEMETRY_URL`,
+`TELEMETRY_URL`, `TEAMCLAUDE`, `TEAMCLAUDE_URL`,
 `AUTO_SCREENSHOT_DEFAULT`, `SHOT_SCOPE`,
 `SHOT_FORMAT`, `SHOT_JPEG_QUALITY`, `SHOT_DEDUPE_BITS`, `HIDE_SCREENSHOT_TOOL`, `THEME`,
 `SHOW_IN_SCREEN_SHARE_DEFAULT`, `TASKBAR_BUTTON`, `TRAY_ICON`, `SINGLE_INSTANCE`, `HOTKEY`, `WINDOW_ALPHA`,
@@ -140,5 +140,17 @@ The settings themselves:
   Set it to `0` to keep the notice but never block a send. Signing in again from a
   terminal (`claude auth login`) is picked up on its own: no restart, and the
   conversation is kept.
+- `TEAMCLAUDE` / `TEAMCLAUDE_URL` — when a local TeamClaude
+  gateway answers at `TEAMCLAUDE_URL` (default `http://127.0.0.1:3456`) and has an
+  enabled account for the provider, Claude and Codex run through it instead of this
+  machine's own CLI login. That keeps the overlay working where the local login is refused
+  ("Your organization has disabled Claude subscription access for Claude Code"). The
+  allowance gauge then shows the pooled account's 5-hour and weekly figures from
+  TeamClaude's status page. If the gateway isn't running, both CLIs start directly as
+  before, and a gateway started later is picked up within seconds. Your own
+  `ANTHROPIC_API_KEY`, Bedrock, Vertex, another `ANTHROPIC_BASE_URL`, `OPENAI_API_KEY` or
+  `OPENAI_BASE_URL` always wins. Env vars: `CLAUDE_OVERLAY_TEAMCLAUDE=0` turns routing
+  off, `CLAUDE_OVERLAY_TEAMCLAUDE_URL` moves it, and `CLAUDE_OVERLAY_TEAMCLAUDE_TOKEN`
+  replaces the loopback bearer token (`teamclaude-loopback`).
 - `AUTO_SCREENSHOT_DEFAULT`, `FONT_SANS/SERIF/MONO`, `CORNER_RADIUS`, `ORB_SIZE`,
   `HIDE_SCREENSHOT_TOOL`, `WINDOW_ALPHA` — see inline comments.

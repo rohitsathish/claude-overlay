@@ -36,7 +36,8 @@ behaviour has an env-var escape hatch (config.AUTH_GATE / CLAUDE_OVERLAY_AUTH_GA
 Absence of evidence is never treated as evidence: no file, unreadable file, secure-store
 (keychain) backend, or an expiry merely in the past all return None.
 
-Leaf module: stdlib only, no project imports. Every function degrades to None/False on
+Leaf module: stdlib only, plus teamclaude (itself stdlib only, reading config when it is
+loaded). Every function degrades to None/False on
 ANY failure and never raises into the caller.
 """
 
@@ -48,6 +49,8 @@ import sys
 import threading
 import time
 from pathlib import Path
+
+import teamclaude
 
 _CRED_FILE = ".credentials.json"
 _SETTINGS_FILE = "settings.json"
@@ -79,6 +82,12 @@ _AUTH_ERROR_MARKERS = (
     "oauthrefreshdeaderror",                    # ...and its class name, if it leaks raw
     "run /login",                               # the instruction both of those carry
     "claude auth login",                        # newer wording for the same fix
+    # "Your organization has disabled Claude subscription access for Claude Code · Use an
+    # Anthropic API key instead, or ask your admin to enable access": this login will never
+    # work for Claude Code. Flagging it lets _auth_recycle look for TeamClaude once more and
+    # reconnect through it when it is running.
+    "disabled claude subscription access",
+    "organization has disabled",
 )
 
 
@@ -255,6 +264,13 @@ def alt_auth_configured() -> bool:
             return True
     except Exception:
         pass
+    # Last, because it may ask the network (a loopback probe, cached for seconds): a local
+    # TeamClaude gateway with an enabled Claude account authenticates the CLI instead.
+    try:
+        if teamclaude.claude_route():
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -271,13 +287,15 @@ def dead_reason():
       * no file / unreadable file / no claudeAiOauth key — the tokens may be in a keychain
         or another auth source may be in play, i.e. we have no evidence at all.
     One-sided on purpose: a wrong "dead" here would block messages that would have worked."""
-    if alt_auth_configured():
-        return None
     oauth = _read_oauth()
     if oauth is None:
         return None
     rt = oauth.get("refreshToken")
     if not isinstance(rt, str) or rt != "":       # exactly the blank marker, nothing else
+        return None
+    # Checked after the marker, not before: alt_auth_configured may probe TeamClaude, and
+    # this runs on the UI thread, so only a login that is already blanked pays for it.
+    if alt_auth_configured():
         return None
     return "the Claude CLI cleared its stored login after a failed token refresh"
 

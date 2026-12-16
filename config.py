@@ -540,6 +540,13 @@ AUTH_GATE = _env_bool("CLAUDE_OVERLAY_AUTH_GATE", True)   # when the `claude` CL
                             # down for API-key/Bedrock/Vertex/apiKeyHelper setups), but set
                             # CLAUDE_OVERLAY_AUTH_GATE=0 to never hold a send back — the notice
                             # still appears, it just stops blocking.
+TEAMCLAUDE = _env_bool("CLAUDE_OVERLAY_TEAMCLAUDE", True)   # when a local TeamClaude
+                            # gateway is running and has an enabled account for the provider,
+                            # route Claude and Codex through it (teamclaude.py). Your own API
+                            # key / Bedrock / Vertex / base URL always wins. Set
+                            # CLAUDE_OVERLAY_TEAMCLAUDE=0 to always start the CLI directly.
+TEAMCLAUDE_URL = (os.environ.get("CLAUDE_OVERLAY_TEAMCLAUDE_URL") or "").strip()   # "" =
+                            # http://127.0.0.1:3456, TeamClaude's default address
 AUTH_CHECK_INTERVAL = 20.0  # seconds between credential-file checks in the UI pump. One stat()
                             # plus (only when it changed) a ~1KB JSON read, so it stays off the
                             # streaming path; frequent enough that a re-login in a terminal is
@@ -821,6 +828,8 @@ _USER_CONFIG_KEYS = {
     "CODEX_EFFORT": _v_choice("", "auto", "low", "medium", "high", "xhigh", "max", "ultra"),
     "CODEX_SANDBOX": _v_choice("workspace-write", "danger-full-access"),
     "CODEX_APPROVALS_REVIEWER": _v_choice("auto_review", "user"),
+    "TEAMCLAUDE": _v_bool,                     # false = never route through a local TeamClaude
+    "TEAMCLAUDE_URL": _v_str,
     # capture
     "AUTO_SCREENSHOT_DEFAULT": _v_bool,
     "SHOT_SCOPE": _v_choice("screens", "window"),
@@ -861,6 +870,8 @@ _ENV_BEATS_JSON = {
     "SINGLE_INSTANCE": "CLAUDE_OVERLAY_SINGLE_INSTANCE",
     "TELEMETRY": "CLAUDE_OVERLAY_TELEMETRY",
     "TELEMETRY_URL": "CLAUDE_OVERLAY_TELEMETRY_URL",
+    "TEAMCLAUDE": "CLAUDE_OVERLAY_TEAMCLAUDE",
+    "TEAMCLAUDE_URL": "CLAUDE_OVERLAY_TEAMCLAUDE_URL",
 }
 
 

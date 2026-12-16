@@ -27,6 +27,10 @@ import pytest
 os.environ["CLAUDE_OVERLAY_CONFIG"] = os.path.join(
     tempfile.gettempdir(), "claude_overlay_test_no_user_config", "config.json")
 
+# Never route through a TeamClaude gateway that happens to run on the test machine: the
+# suite asserts the direct-CLI behaviour. tests/test_teamclaude.py turns it back on per test.
+os.environ["CLAUDE_OVERLAY_TEAMCLAUDE"] = "0"
+
 # Import the worker (and with it claude_agent_sdk) on the MAIN thread before any test
 # module can import claude_overlay, because that import starts a background thread doing
 # the same import. Two threads entering one package from different top-level modules take

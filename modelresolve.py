@@ -67,6 +67,27 @@ def _find_cli():
     return shutil.which("claude")
 
 
+def _cli_env():
+    """The environment for a probe: the streaming session's TeamClaude route when it has
+    one (worker._make_options uses the same teamclaude.claude_env), so the probe answers
+    for the backend the session will really use and never falls back to a login the
+    session doesn't use (an org account refused for Claude Code, say). None = inherit."""
+    try:
+        import teamclaude
+        route = teamclaude.claude_route()
+    except Exception:
+        return None
+    if not route:
+        return None
+    env = dict(os.environ)
+    for k, v in teamclaude.claude_env(route).items():
+        if v:
+            env[k] = v
+        else:
+            env.pop(k, None)
+    return env
+
+
 def _run_cli(cli, args, timeout):
     """Run the CLI capturing BYTES and decode UTF-8 ourselves. Never pass text=True: the
     CLI emits UTF-8, but Python would decode with the locale codec (e.g. cp950 on a zh-TW
@@ -75,7 +96,7 @@ def _run_cli(cli, args, timeout):
     stdout on a clean (rc 0) run, else None. Never raises."""
     try:
         r = subprocess.run([cli, *args], capture_output=True, timeout=timeout,
-                           creationflags=_CREATE_NO_WINDOW)
+                           creationflags=_CREATE_NO_WINDOW, env=_cli_env())
     except Exception:
         return None
     if r.returncode != 0:

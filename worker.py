@@ -92,6 +92,7 @@ from config import *
 from debuglog import dbg, DEBUG_LOG, _UIQueueTap, _dbg_stream_last, _dbg_think_last
 from modelresolve import resolve_model
 import authstate
+import teamclaude
 
 
 def _stat_reason(exc):
@@ -188,6 +189,7 @@ class ClaudeWorker(threading.Thread):
         # Whether that one recycle attempt has already been spent for the current failure,
         # so a genuinely dead login can't put us in a reconnect loop.
         self._auth_recycled = False
+        self._tc_route = None       # the TeamClaude route the live client was built with
         # Last lines the CLI wrote to stderr (see _on_cli_stderr). Bounded: the CLI is
         # long-lived and a chatty build must not grow this for the whole session.
         self._stderr_tail = collections.deque(maxlen=20)
@@ -495,6 +497,16 @@ class ClaudeWorker(threading.Thread):
             # Claude Code 2.1.150 does not support this model". modelresolve also probes
             # shutil.which("claude"), so this keeps the probe and the session on ONE CLI.
             opts["cli_path"] = cli
+        # A local TeamClaude gateway with an enabled Claude account: point the CLI at it.
+        # This is what keeps the overlay working where the machine's own `claude` login is
+        # refused (an org that disabled subscription access for Claude Code). None = no
+        # gateway, or the user configured their own backend: the CLI starts as it always did.
+        route = teamclaude.claude_route()
+        if route != getattr(self, "_tc_route", None):
+            dbg("teamclaude", "claude via " + (route["base_url"] if route else "direct CLI"))
+        self._tc_route = route
+        if route:
+            opts["env"] = teamclaude.claude_env(route)
         if self._effort:
             # Same dial as the CLI's --effort flag, scoped to this overlay session. ""
             # passes nothing, so the CLI keeps honouring the user's own settings.json
@@ -953,8 +965,21 @@ class ClaudeWorker(threading.Thread):
         elif self._auth_error_seen and not self._auth_recycled:
             self._auth_recycled = True
             dbg("auth_recycle", "retrying once after an auth error")
-            await self._reconnect(note="↻ Restarting the Claude CLI session to clear a stale "
-                                       "login (your conversation is kept).")
+            # Look for TeamClaude again right now instead of trusting a cached miss: a
+            # session that started before the gateway came up and was refused ("your
+            # organization has disabled Claude subscription access") reconnects through it.
+            route = None
+            try:
+                route = teamclaude.claude_route(force=True)
+            except Exception:
+                pass
+            if route and not getattr(self, "_tc_route", None):
+                note = ("↻ Reconnecting through TeamClaude at " + route["base_url"]
+                        + " (your conversation is kept).")
+            else:
+                note = ("↻ Restarting the Claude CLI session to clear a stale "
+                        "login (your conversation is kept).")
+            await self._reconnect(note=note)
 
     async def _run_turn(self, payload):
         text, image_paths = payload if isinstance(payload, tuple) else (payload, [])

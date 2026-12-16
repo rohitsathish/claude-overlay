@@ -30,6 +30,7 @@ from pathlib import Path
 from config import *
 from config import __version__
 from debuglog import dbg, DEBUG_LOG, _UIQueueTap
+import teamclaude
 
 # The same PATH help worker.py gives the `claude` CLI: a global npm install lands in
 # %APPDATA%\npm, which a session started before the install can't see yet. Node's own
@@ -112,6 +113,39 @@ def codex_command():
     return [exe]
 
 
+def _teamclaude_route():
+    """The TeamClaude route app-server should start with, or None for a direct start.
+
+    A test's fake server (CLAUDE_OVERLAY_CODEX_CMD) is routed only when
+    CLAUDE_OVERLAY_TEAMCLAUDE is explicitly on, so a gateway that happens to run on the
+    test machine can't change what the suite drives."""
+    try:
+        if os.environ.get("CLAUDE_OVERLAY_CODEX_CMD") and not teamclaude.explicitly_enabled():
+            return None
+        return teamclaude.codex_route()
+    except Exception:
+        return None
+
+
+def _tc_rate_snapshot():
+    """TeamClaude's allowance for its active Codex account, in account/rateLimits/read's
+    shape (usedPercent 0-100, resetsAt epoch seconds), or None. Through TeamClaude with no
+    local Codex login, app-server answers that read with "codex account authentication
+    required", and the ring would otherwise stay empty."""
+    try:
+        q = teamclaude.quota_for("codex")
+    except Exception:
+        return None
+    wins = (q or {}).get("windows") or {}
+    snap = {}
+    for key, name, mins in (("primary", "five_hour", 300), ("secondary", "seven_day", 10080)):
+        w = wins.get(name)
+        if w:
+            snap[key] = {"usedPercent": round(w["utilization"] * 100, 1),
+                         "windowDurationMins": mins, "resetsAt": w.get("resets_at")}
+    return snap or None
+
+
 def _npm_native_exe(npm_dir):
     arch = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
     cpu = "aarch64" if arch == "arm64" else "x86_64"
@@ -148,12 +182,14 @@ class RpcError(Exception):
 class _Rpc:
     """One `codex app-server` process and the JSON-RPC plumbing around it."""
 
-    def __init__(self, argv, inbox, gen):
+    def __init__(self, argv, inbox, gen, server_args=None):
         env = dict(os.environ)
         if any("node_modules" in a for a in argv[:1]):
             env.setdefault("CODEX_MANAGED_BY_NPM", "1")   # what the npm launcher would set
+        # server_args go AFTER the subcommand: Codex subcommands parse their own -c
+        # overrides, and root-level ones are lost by some of them (tcodex does the same).
         self.proc = subprocess.Popen(
-            argv + ["app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            argv + ["app-server"] + list(server_args or []), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, cwd=WORKING_DIR, env=env, creationflags=_CREATE_NO_WINDOW)
         self.inbox, self.gen = inbox, gen
         self._wlock = threading.Lock()
@@ -323,6 +359,7 @@ class CodexWorker(threading.Thread):
         self._next_rate_poll = 0.0
         self._next_auth_poll = 0.0
         self._signed_in = None                 # last known Codex login state
+        self._tc_route = None                  # TeamClaude route app-server started with
         self.models = []                       # [{id, label, efforts, default_effort, is_default}]
         self._model = CODEX_MODEL or None      # explicit model override; None = Codex's default
         self._served_model = None              # what the thread actually runs
@@ -520,8 +557,13 @@ class CodexWorker(threading.Thread):
             return False
         self._gen += 1
         self.ui.put(("status", "starting Codex…"))
+        route = _teamclaude_route()
+        if route != self._tc_route:
+            dbg("teamclaude", "codex via " + (route["base_url"] if route else "direct CLI"))
+        self._tc_route = route
         try:
-            rpc = _Rpc(argv + _mcp_flags(), self._inbox, self._gen)
+            rpc = _Rpc(argv + _mcp_flags(), self._inbox, self._gen,
+                       server_args=route["config_args"] if route else None)
         except Exception as e:
             self.ui.put(("error", f"Couldn't start the Codex CLI ({' '.join(argv)}): "
                                   f"{type(e).__name__}: {e}"))
@@ -599,8 +641,8 @@ class CodexWorker(threading.Thread):
         failed = isinstance(res, Exception)
         if tag == "models" and not failed:
             self._adopt_models((res or {}).get("data") or [])
-        elif tag == "rl" and not failed:
-            self._merge_rate_limits((res or {}).get("rateLimits"), full=True)
+        elif tag == "rl":
+            self._adopt_rate_limits(None if failed else res)
         elif tag == "acct" and not failed:
             self._account(res or {})
         elif tag == "threads":
@@ -706,8 +748,18 @@ class CodexWorker(threading.Thread):
             res = self._rpc.request("account/rateLimits/read") or {}
         except Exception as e:
             dbg("codex_ratelimits", f"{type(e).__name__}: {e}")
-            return
-        self._merge_rate_limits(res.get("rateLimits"), full=True)
+            res = None
+        self._adopt_rate_limits(res)
+
+    def _adopt_rate_limits(self, res):
+        """An account/rateLimits/read answer (None = the read failed). Through TeamClaude an
+        empty or failed read falls back to TeamClaude's own figure for the pooled account."""
+        snap = (res or {}).get("rateLimits") if isinstance(res, dict) else None
+        if self._tc_route and not (isinstance(snap, dict)
+                                   and (snap.get("primary") or snap.get("secondary"))):
+            snap = _tc_rate_snapshot() or snap
+        if snap is not None:
+            self._merge_rate_limits(snap, full=True)
 
     def _sandbox_mode(self, probe_aware=True):
         """The sandbox to ask for: Read-only, or the strongest mode the machine allows at or

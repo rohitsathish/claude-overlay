@@ -43,8 +43,9 @@ untouched by this file. The worst failure available here is a percentage a minut
 date; it can never be a wrong action.
 
 Leaf module: the stdlib, plus authstate (for the credential path, and to know when another
-auth source means there is no plan allowance to report) and debuglog - both of which import
-nothing but the stdlib themselves. Every function degrades to None on ANY failure - offline,
+auth source means there is no plan allowance to report), debuglog, and teamclaude (when
+Claude runs through a local TeamClaude gateway the reading comes from its status page
+instead - loopback only, no token sent). Every function degrades to None on ANY failure - offline,
 a corporate proxy, a keychain-backed login with no file at all, an endpoint that changed
 shape - so a poll can never break a running overlay: the statusline simply goes on doing
 what it did before this module existed.
@@ -58,6 +59,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 import authstate
+import teamclaude
 from debuglog import dbg
 
 _URL = "https://api.anthropic.com/api/oauth/usage"
@@ -200,9 +202,24 @@ def reading(data):
     return {"windows": out} if out else None
 
 
+def _teamclaude_reading():
+    """(routed, reading). routed is True when Claude runs through a local TeamClaude: the
+    allowance that matters is then the pooled account's, which TeamClaude reports itself,
+    and the machine's own OAuth token (possibly one refused for Claude Code) is not asked."""
+    try:
+        if not teamclaude.claude_route():
+            return False, None
+        return True, teamclaude.quota_for("anthropic")
+    except Exception:
+        return False, None
+
+
 def poll_once():
     """One end-to-end reading, or None. Every failure above collapses to None right here, so
     a caller never has to know which of them happened."""
+    routed, r = _teamclaude_reading()
+    if routed:
+        return r
     tok = _access_token()
     if not tok:
         return None

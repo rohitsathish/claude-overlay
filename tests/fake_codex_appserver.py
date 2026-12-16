@@ -11,6 +11,10 @@ Behaviour knobs (environment):
   FAKE_CODEX_WS      "ok" → the workspace-write probe succeeds; "hang" → it never answers
   FAKE_CODEX_SIGNED_OUT  "1" → account/read reports no login
   FAKE_CODEX_USED    the 5-hour window's used percent (default 40)
+  FAKE_CODEX_RL_FAIL "1" → account/rateLimits/read fails the way it does through TeamClaude
+                     with no local Codex login
+The server's own argv is logged first as {"argv": [...]}, so tests can check where the
+worker put its -c overrides.
 Turn behaviour is keyed off the prompt text:
   APPROVE → asks for command approval first; FAIL → the turn fails on a usage limit;
   SLOW → runs until turn/interrupt; DIE → the process exits mid-turn;
@@ -112,6 +116,9 @@ def handle(msg):
             {"id": "th-c", "preview": "throwaway", "ephemeral": True}]}})
     elif method == "thread/archive":
         send({"id": rid, "result": {}})
+    elif method == "account/rateLimits/read" and os.environ.get("FAKE_CODEX_RL_FAIL") == "1":
+        send({"id": rid, "error": {"code": -32600,
+                                   "message": "codex account authentication required to read rate limits"}})
     elif method == "account/rateLimits/read":
         used = int(os.environ.get("FAKE_CODEX_USED", "40"))
         send({"id": rid, "result": {"rateLimits": {
@@ -198,6 +205,7 @@ def handle(msg):
 
 
 def main():
+    log({"argv": sys.argv[1:]})
     for line in sys.stdin:
         line = line.strip()
         if line:
