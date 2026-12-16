@@ -228,7 +228,8 @@ def check():
     platform_layer = "macutils.py" if sys.platform == "darwin" else "win32utils.py"
     missing = [m for m in ("config.py", "worker.py", "debuglog.py", platform_layer,
                            "screengeom.py", "modelresolve.py", "cliupdate.py",
-                           "authstate.py", "crashreport.py", "usage.py", "teamclaude.py")
+                           "authstate.py", "crashreport.py", "usage.py", "teamclaude.py",
+                           "singleinstance.py")
                if not os.path.isfile(os.path.join(repo_dir(), m))]
     if missing:
         problems.append(Problem(

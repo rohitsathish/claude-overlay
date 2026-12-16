@@ -546,3 +546,23 @@ def _drain(q):
             out.append(q.get_nowait())
         except queue.Empty:
             return out
+
+
+# ── edge cases (from the review pass) ───────────────────────────────────────────
+
+def test_quota_legacy_current_account_zero_and_bool(tc):
+    # No currentAccounts: the older single currentAccount names the Claude account. A 0.0
+    # reading is a reading, and a bool where a number belongs is not.
+    other = acct("other@x", u5=0.9, u7=0.8)
+    legacy = acct("legacy@x", u5=0.0, r5=1797399000000)
+    legacy["quota"]["unified7d"] = True
+    tc.body = status(other, legacy, currentAccount="legacy@x")
+    assert teamclaude.quota_for("anthropic") == {"windows": {
+        "five_hour": {"utilization": 0.0, "resets_at": 1797399000.0}}}
+
+
+def test_codex_idle_timeout_ignores_bool_hold_seconds(tc):
+    tc.body = status(acct("c@x", "codex"), holdSeconds=False)
+    tc.body["server"]["holdSeconds"] = True
+    assert teamclaude.codex_route()["config_args"][-1] == (
+        f"model_providers.teamclaude.stream_idle_timeout_ms={teamclaude.DEFAULT_CODEX_IDLE_MS}")
