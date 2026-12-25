@@ -293,6 +293,7 @@ def _clean_overlay(ov):
     ov._chat_history = []
     ov._handoff_pending = False
     ov._handoff_from = None
+    ov._handoff_in_flight = None
     ov._turn_history_added = False
     ov._agy_models = []
     ov._agy_pools = {}

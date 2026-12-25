@@ -864,6 +864,7 @@ class Overlay:
         self._chat_history = []            # canonical turns for cross-provider context transfer
         self._handoff_pending = False      # next outgoing prompt includes _chat_history
         self._handoff_from = None          # provider switched away from during transfer
+        self._handoff_in_flight = None     # {"from": ..., "user_idx": ...} until turn succeeds
         self._turn_history_added = False   # one canonical assistant entry per turn
         self._switch_panel = None          # active mid-chat switch choice overlay frame
         self._settings_panel = None        # active in-overlay Settings popover frame
@@ -1362,6 +1363,19 @@ class Overlay:
                 "text": raw + " [stopped]",
             })
 
+    def _rollback_failed_handoff(self):
+        info = getattr(self, "_handoff_in_flight", None)
+        if not info:
+            return
+        self._handoff_in_flight = None
+        if not getattr(self, "_turn_history_added", False):
+            idx = info.get("user_idx")
+            if isinstance(idx, int) and idx == len(self._chat_history) - 1:
+                if self._chat_history[idx].get("role") == "user":
+                    self._chat_history.pop(idx)
+            self._handoff_pending = True
+            self._handoff_from = info.get("from")
+
     def _finish_turn_history(self):
         """Record the completed assistant reply once per turn for future context transfers."""
         if getattr(self, "_turn_history_added", False):
@@ -1477,6 +1491,7 @@ class Overlay:
         self._turn_raw = ""
         self._turn_copy_added = False
         self._turn_history_added = False
+        self._handoff_in_flight = None
         self._claude_header = False
         self._thinking_active = False
         self._ctx_pct = None
@@ -3861,15 +3876,13 @@ class Overlay:
         edge_col = _mix(T["border"], T["text"], 0.18)
 
         panel = tk.Frame(self.root, bg=card_bg, highlightthickness=1,
-                         highlightbackground=edge_col,
-                         padx=self.px(UI_SPACE_MD), pady=self.px(UI_SPACE_MD))
+                         highlightbackground=edge_col)
         shadow = tk.Frame(self.root, bg=_mix(T["bg"], T["text"], 0.14))
-        anchor_y = max(self.px(UI_TITLEBAR_H + UI_SPACE_SM), win_h - self.px(UI_INPUT_H + 58))
-        panel.place(x=self.px(UI_SPACE_LG), y=anchor_y, anchor="sw", width=panel_w)
+        pad_m = self.px(UI_SPACE_MD)
 
-        # Header
-        hdr = tk.Frame(panel, bg=card_bg)
-        hdr.pack(fill="x", pady=(0, self.px(UI_SPACE_SM)))
+        # Header stays pinned above any scrollable body so title + ✕ never clip on short windows.
+        hdr = tk.Frame(panel, bg=card_bg, padx=pad_m, pady=pad_m)
+        hdr.pack(fill="x")
         tk.Label(hdr, text="Settings", bg=card_bg, fg=T["text"], font=self.f_chip, anchor="w").pack(side="left")
         close_lbl = tk.Label(hdr, text="✕", bg=card_bg, fg=T["muted"], font=self.f_small,
                              cursor="hand2", padx=self.px(UI_SPACE_XS))
@@ -3877,13 +3890,18 @@ class Overlay:
         close_lbl.bind("<Enter>", lambda ev: close_lbl.configure(fg=T["text"]))
         close_lbl.bind("<Leave>", lambda ev: close_lbl.configure(fg=T["muted"]))
         close_lbl.bind("<Button-1>", lambda ev: self._close_settings_panel())
-        tk.Frame(panel, bg=T["border"], height=1).pack(fill="x", pady=(0, self.px(UI_SPACE_XS)))
+        tk.Frame(panel, bg=T["border"], height=1).pack(fill="x", padx=pad_m)
+
+        body_cv = tk.Canvas(panel, bg=card_bg, highlightthickness=0, bd=0)
+        body_cv.pack(fill="both", expand=True)
+        body = tk.Frame(body_cv, bg=card_bg, padx=pad_m, pady=self.px(UI_SPACE_SM))
+        body_win = body_cv.create_window(0, 0, window=body, anchor="nw")
 
         def _add_row(lbl, cmd):
             clean = lbl.strip()
             checked = clean.startswith("✓")
             name = clean.lstrip("✓").strip()
-            row = tk.Frame(panel, bg=card_bg, cursor="hand2")
+            row = tk.Frame(body, bg=card_bg, cursor="hand2")
             row.pack(fill="x", pady=self.px(1))
             mark = tk.Label(row, text=("✓" if checked else ""), bg=card_bg,
                             fg=T["accent"], font=self.f_small, width=2, anchor="center",
@@ -3905,9 +3923,9 @@ class Overlay:
 
         for lbl, cmd in self._gear_items():
             if cmd is None:
-                tk.Frame(panel, bg=T["border"], height=1).pack(fill="x", pady=self.px(UI_SPACE_SM))
+                tk.Frame(body, bg=T["border"], height=1).pack(fill="x", pady=self.px(UI_SPACE_SM))
             elif isinstance(cmd, list):
-                sec = tk.Frame(panel, bg=card_bg)
+                sec = tk.Frame(body, bg=card_bg)
                 sec.pack(fill="x", pady=(self.px(UI_SPACE_XS), self.px(2)))
                 tk.Label(sec, text=lbl.strip(), bg=card_bg, fg=T["muted"],
                          font=self.f_chip, anchor="w").pack(fill="x", pady=(0, self.px(UI_SPACE_XS)))
@@ -3940,9 +3958,33 @@ class Overlay:
             else:
                 _add_row(lbl, cmd)
 
-        panel.update_idletasks()
-        shadow.place(x=self.px(UI_SPACE_LG + 2), y=anchor_y + self.px(2),
-                     anchor="sw", width=panel_w, height=panel.winfo_reqheight())
+        inner_w = max(self.px(200), panel_w - 2)
+        body_cv.itemconfigure(body_win, width=inner_w)
+        hdr.update_idletasks()
+        body.update_idletasks()
+        hdr_h = hdr.winfo_reqheight() + 1
+        body_req_h = body.winfo_reqheight()
+        req_h = hdr_h + body_req_h + 2
+        top_y = self.px(UI_TITLEBAR_H + UI_SPACE_XS)
+        anchor_y = max(top_y + self.px(120), win_h - self.px(UI_INPUT_H + 58))
+        if req_h <= anchor_y - top_y:
+            panel_h = req_h
+            place_y = anchor_y - panel_h
+        else:
+            panel_h = max(self.px(120), min(req_h, win_h - top_y - self.px(UI_SPACE_SM)))
+            place_y = max(top_y, min(anchor_y - panel_h, win_h - panel_h - self.px(UI_SPACE_SM)))
+        body_h = max(1, panel_h - hdr_h - 2)
+        body_cv.configure(width=inner_w, height=body_h, scrollregion=(0, 0, inner_w, body_req_h))
+        if body_req_h > body_h:
+            def _wheel(ev):
+                step = -1 if getattr(ev, "delta", 0) > 0 else 1
+                body_cv.yview_scroll(step, "units")
+                return "break"
+            for wg in (panel, body_cv, body) + tuple(body.winfo_children()):
+                wg.bind("<MouseWheel>", _wheel, add="+")
+        panel.place(x=self.px(UI_SPACE_LG), y=place_y, anchor="nw", width=panel_w, height=panel_h)
+        shadow.place(x=self.px(UI_SPACE_LG + 2), y=place_y + self.px(2),
+                     anchor="nw", width=panel_w, height=panel_h)
         shadow.lift()
         panel.lift()
 
@@ -6602,8 +6644,14 @@ class Overlay:
         return "break"
 
     def _on_escape(self, e=None):
-        """Esc in the box: Stop the streaming reply (which also drops the line-up — see
-        _send_or_stop); with nothing streaming, clear any queued messages instead."""
+        """Esc dismisses open popovers first; otherwise stops the streaming reply or clears
+        any queued messages."""
+        if getattr(self, "_switch_panel", None) is not None:
+            self._dismiss_switch_prompt()
+            return "break"
+        if getattr(self, "_settings_panel", None) is not None:
+            self._close_settings_panel()
+            return "break"
         if self.busy:
             self._send_or_stop()
             return "break"
@@ -6823,17 +6871,23 @@ class Overlay:
             outgoing = self._build_prompt(text, shots, images, docs)
         # First turn after a mid-chat "Transfer context" switch: prepend the compact
         # canonical transcript once, then continue natively in the new provider's session.
+        handoff_from = getattr(self, "_handoff_from", None)
+        handoff_used = False
         if getattr(self, "_handoff_pending", False) and self._chat_history:
             ctx = _format_handoff_context(self._chat_history)
             if ctx:
                 outgoing = f"{ctx}\n\n{outgoing}"
+                handoff_used = True
             self._handoff_pending = False
             self._handoff_from = None
+        user_idx = len(self._chat_history)
         self._chat_history.append({
             "role": "user",
             "provider": self.provider,
             "text": (text or "").strip() or label,
         })
+        self._handoff_in_flight = ({"from": handoff_from, "user_idx": user_idx}
+                                   if handoff_used else None)
         self.worker.ask(outgoing, paths)
         self._set_busy(True)
 
@@ -7547,6 +7601,7 @@ class Overlay:
         self._chat_history.clear()
         self._handoff_pending = False
         self._handoff_from = None
+        self._handoff_in_flight = None
         self._turn_history_added = False
         self.chat.delete("1.0", "end")
         self._md_reset()                 # chat wiped → drop md tail/table/fence state + marks
@@ -7874,7 +7929,7 @@ class Overlay:
         m_txt = f"{raw_model} ▾"
         c_txt, q_txt, v_txt = ctx_full, q_full, ver_full
 
-        # Progressive graceful compaction — never clips mid-glyph.
+        # Progressive graceful compaction — drop low-priority items before truncating model.
         if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget:
             v_txt = "·  ⬆" if self._update_available else ""
         if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget:
@@ -7886,16 +7941,15 @@ class Overlay:
             cand = f"{short_m} ▾"
             if f.measure(cand) < f.measure(m_txt):
                 m_txt = cand
+        if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget and q_txt:
+            q_txt = ""
+        if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget:
+            c_txt = ""
         if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget:
             fixed = total_w("", eff_txt, c_txt, q_txt, v_txt) + gap_px
             room_m = max(self.px(72), budget - fixed)
             if f.measure(m_txt) > room_m:
                 m_txt = self._truncate_to_px(f, raw_model, max(self.px(48), room_m - f.measure(" ▾"))) + " ▾"
-        if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget and q_txt:
-            # Drop quota before clipping model/effort/ctx on ultra-narrow windows.
-            q_txt = ""
-        if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget:
-            c_txt = ""
 
         self.statusline.configure(text=m_txt, fg=T["muted"])
         self.effort_lbl.configure(text=eff_txt, fg=T["muted"])
@@ -8784,6 +8838,7 @@ class Overlay:
             self.add_sys("⏳ Finish (or Stop) the current reply before switching model.")
             return
         self._set_status("switching model…")
+        self._pending_model = None          # a manual pick beats any in-flight remembered load
         self._chosen_model = val            # a worker restarted for a CLI update gets it back
         _save_state(**{_model_state_key(self.provider): val})   # and so does the next launch
         self.worker.set_model(val)
@@ -9245,6 +9300,7 @@ class Overlay:
             self._forget_sent_shots()
         elif kind == "error":
             self.add_err(str(payload))
+            self._rollback_failed_handoff()
             self._set_busy(False)
             # Any error may mean the turn (and its screenshot) never reached the model, or
             # that the worker reconnected into a fresh session. Deliberately coarse: the
@@ -9258,6 +9314,7 @@ class Overlay:
             # the SDK reports a turn that ended in error here even when no exception was raised on
             # our side; surface it WITH the CLI's reason (subtype/result) instead of a generic line.
             if isinstance(payload, dict) and payload.get("is_error"):
+                self._rollback_failed_handoff()
                 self.add_err(self._format_turn_error(payload))
                 # A turn refused for allowance never reached Claude. Give the text back
                 # rather than make the user reconstruct it after a wait they didn't choose.
@@ -9275,6 +9332,7 @@ class Overlay:
                 # doesn't remove images that are already part of the conversation.)
                 self._pending_shot_hashes.clear()
             else:
+                self._handoff_in_flight = None
                 # Clean result: the model has verifiably seen this turn's images — they
                 # become the dedupe baseline.
                 self._sent_shot_hashes.update(self._pending_shot_hashes)

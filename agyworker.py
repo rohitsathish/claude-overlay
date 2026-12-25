@@ -59,6 +59,7 @@ from config import (
     AUTH_CHECK_INTERVAL,
     DISCONNECT_TIMEOUT,
     IMAGE_EXTS,
+    MAX_INLINE_DOC_BYTES,
     MAX_INLINE_DOC_CHARS,
     MAX_INLINE_DOC_TOTAL_CHARS,
     MAX_INLINE_IMAGES,
@@ -612,6 +613,32 @@ def check_auth(argv=None, timeout=10):
 
 # ── Command & payload helpers ────────────────────────────────────────────────
 
+_CLAUDE_MODE_MAP = {
+    "bypasspermissions": lambda: AGY_PERMISSION_MODE or "dangerously-skip-permissions",
+    "acceptedits": lambda: "accept-edits",
+    "default": lambda: AGY_PERMISSION_MODE or "dangerously-skip-permissions",
+    "plan": lambda: "plan",
+}
+
+
+def normalize_permission_mode(mode=None, read_only=False):
+    """Map Claude or AntiGravity permission mode names to an `agy` mode string.
+
+    Guarantees `build_turn_cmd()` never silently drops permission flags when the overlay
+    passes Claude's full-access mode (`"bypassPermissions"`, `"acceptEdits"`, `"default"`)."""
+    if read_only:
+        return "plan"
+    raw = str(mode or "").strip()
+    low = raw.lower()
+    if not raw:
+        return AGY_PERMISSION_MODE or "dangerously-skip-permissions"
+    if raw in ("dangerously-skip-permissions", "plan", "auto", "accept-edits"):
+        return raw
+    if low in _CLAUDE_MODE_MAP:
+        return _CLAUDE_MODE_MAP[low]()
+    return AGY_PERMISSION_MODE or "dangerously-skip-permissions"
+
+
 def build_turn_cmd(argv, model=None, effort=None, conversation_id=None,
                    read_only=False, permission_mode=None, add_dirs=None,
                    no_server=True):
@@ -632,7 +659,7 @@ def build_turn_cmd(argv, model=None, effort=None, conversation_id=None,
         cmd.extend(["--effort", str(effort)])
     if conversation_id:
         cmd.extend(["--conversation", str(conversation_id)])
-    mode = "plan" if read_only else (permission_mode or AGY_PERMISSION_MODE)
+    mode = normalize_permission_mode(permission_mode, read_only=read_only)
     if mode == "dangerously-skip-permissions":
         cmd.append("--dangerously-skip-permissions")
     elif mode in ("plan", "auto", "accept-edits"):
@@ -719,6 +746,11 @@ def _doc_text(p, ext, already):
 
 
 def _pdf_text(p, already):
+    try:
+        if Path(p).stat().st_size > MAX_INLINE_DOC_BYTES:
+            return "", 0
+    except Exception:
+        return "", 0
     room = min(MAX_INLINE_DOC_CHARS, max(0, MAX_INLINE_DOC_TOTAL_CHARS - already))
     if room <= 0:
         return "", 0
@@ -847,12 +879,13 @@ class AgyWorker(threading.Thread):
         self._asking = False
         self._cancel = False
         self._read_only = (permission_mode == "plan")
-        self._permission_mode = permission_mode or AGY_PERMISSION_MODE
+        self._permission_mode = normalize_permission_mode(permission_mode, read_only=self._read_only)
         self._effort = AGY_EFFORT if effort is None else (effort or "")
         self._model = AGY_MODEL or None
         self._resolved_model = None
         self._cli_effort = None
         self._system_sent = False
+        self._extra_add_dirs = []
         self.models = []
         self._pools = {}
         self._last_quota_status = None
@@ -896,22 +929,30 @@ class AgyWorker(threading.Thread):
     def interrupt(self):
         """Stop the active turn immediately without blocking the UI thread."""
         with self._turn_lock:
-            active = self._turn is not None
+            turn_obj = self._turn
+            active = turn_obj is not None
             if self._asking and not active:
                 self._cancel = True
             elif active:
                 self._cancel = True
-        proc = self._proc
+            gen = self._gen
+        with self._proc_lock:
+            proc = self._proc
         if proc is not None and (active or self._asking):
             threading.Thread(
                 target=self._interrupt_proc,
-                args=(proc,),
+                args=(proc, gen, turn_obj),
                 name="agy-interrupt",
                 daemon=True,
             ).start()
 
-    @staticmethod
-    def _interrupt_proc(proc):
+    def _interrupt_proc(self, proc, gen=None, turn_obj=None):
+        if gen is not None:
+            with self._turn_lock:
+                if self._gen != gen:
+                    return
+                if turn_obj is not None and self._turn is not turn_obj:
+                    return
         _terminate_tree(proc, force=False)
 
     # ── Main loop ──
@@ -1087,7 +1128,7 @@ class AgyWorker(threading.Thread):
     def _do_set_model(self, val):
         self._model = str(val).strip() if val else None
         mid, _cli_eff, disp_eff = self._sync_resolution()
-        if disp_eff != self._effort and self._effort != "auto":
+        if disp_eff and disp_eff != "auto" and disp_eff != self._effort and self._effort != "auto":
             self._effort = disp_eff
             self.ui.put(("effort", self._effort))
         if mid:
@@ -1108,8 +1149,8 @@ class AgyWorker(threading.Thread):
 
     def _do_set_permission_mode(self, mode):
         self._read_only = (mode == "plan")
-        self._permission_mode = "plan" if self._read_only else str(mode or AGY_PERMISSION_MODE)
-        self.ui.put(("permission_mode", "plan" if self._read_only else self._permission_mode))
+        self._permission_mode = normalize_permission_mode(mode, read_only=self._read_only)
+        self.ui.put(("permission_mode", self._permission_mode))
         self.ui.put(("status", ""))
 
     def _do_reset(self):
@@ -1153,12 +1194,12 @@ class AgyWorker(threading.Thread):
             return
         try:
             self._teardown()
+            self._resume_id = self._conversation_id
             r = subprocess.run(
                 argv + ["conversations", "compact", self._conversation_id],
                 capture_output=True, timeout=120, stdin=subprocess.DEVNULL,
                 creationflags=_CREATE_NO_WINDOW,
             )
-            self._resume_id = self._conversation_id
             dur = int((time.monotonic() - t0) * 1000)
             if r.returncode == 0:
                 self.ui.put(("compact_done", {
@@ -1178,8 +1219,9 @@ class AgyWorker(threading.Thread):
     # ── Process lifecycle ──
     def _current_launch_sig(self):
         mid, cli_eff, _ = self._sync_resolution()
-        mode = "plan" if self._read_only else (self._permission_mode or AGY_PERMISSION_MODE)
-        return (mid, cli_eff, mode)
+        mode = normalize_permission_mode(self._permission_mode, read_only=self._read_only)
+        dirs = tuple(sorted(set(getattr(self, "_extra_add_dirs", []) or [])))
+        return (mid, cli_eff, mode, dirs)
 
     def _ensure_process(self, for_resume=False):
         want_sig = self._current_launch_sig()
@@ -1196,13 +1238,16 @@ class AgyWorker(threading.Thread):
                          "The AntiGravity CLI (`agy`) isn't installed. Install it and run "
                          "`agy login` in a terminal, then send your message again."))
             return False
-        mid, cli_eff, mode = want_sig
+        mid, cli_eff, mode, extra_dirs = want_sig
         add_dirs = []
         try:
             if SHOT_DIR and Path(SHOT_DIR).is_dir():
                 add_dirs.append(str(SHOT_DIR))
         except Exception:
             pass
+        for d in extra_dirs:
+            if d and d not in add_dirs:
+                add_dirs.append(d)
         cmd = build_turn_cmd(
             argv,
             model=mid,
@@ -1344,10 +1389,33 @@ class AgyWorker(threading.Thread):
             parts.append(str(text))
         return "\n\n".join(parts) if parts else ""
 
+    def _remember_attach_dirs(self, image_paths):
+        """Track parent dirs of attached images/PDFs outside SHOT_DIR/WORKING_DIR."""
+        cur = set(getattr(self, "_extra_add_dirs", []) or [])
+        base_shot = os.path.normcase(os.path.abspath(SHOT_DIR)) if SHOT_DIR else ""
+        base_work = os.path.normcase(os.path.abspath(WORKING_DIR)) if WORKING_DIR else ""
+        for p in (image_paths or []):
+            try:
+                ext = Path(p).suffix.lower()
+                if ext not in IMAGE_EXTS and ext != ".pdf":
+                    continue
+                parent = str(Path(p).resolve().parent)
+                if not parent or not os.path.isdir(parent):
+                    continue
+                norm = os.path.normcase(os.path.abspath(parent))
+                if norm in (base_shot, base_work):
+                    continue
+                cur.add(parent)
+            except Exception:
+                continue
+        if len(cur) != len(getattr(self, "_extra_add_dirs", []) or []):
+            self._extra_add_dirs = sorted(cur)
+
     def _run_turn(self, text, image_paths):
         with self._turn_lock:
             self._asking, self._cancel = True, False
         try:
+            self._remember_attach_dirs(image_paths)
             if not self._ensure_process():
                 self.ui.put(("turn_done", None))
                 return
@@ -1416,7 +1484,15 @@ class AgyWorker(threading.Thread):
         ev = msg.get("event")
         if ev == "init":
             sid = msg.get("conversation_id")
-            if sid:
+            if self._resume_pending:
+                self._resume_pending = False
+                if sid and self._conversation_id and str(sid) != self._conversation_id:
+                    self._conversation_id = str(sid)
+                    self._resume_id = None
+                    self._system_sent = False
+                    self.ui.put(("resume_lost", None))
+                    self.ui.put(("session", self._conversation_id))
+            elif sid:
                 self._conversation_id = str(sid)
                 self.ui.put(("session", self._conversation_id))
             init = msg.get("init") if isinstance(msg.get("init"), dict) else {}
@@ -1511,6 +1587,31 @@ class AgyWorker(threading.Thread):
         self._launch_sig = None
         if not self._running:
             return
+        tail = "\n".join(list(self._stderr_tail)[-10:])
+        missing = _is_conversation_missing(tail)
+        if missing:
+            was_resume = self._resume_pending
+            self._resume_pending = False
+            self._conversation_id = None
+            self._resume_id = None
+            self._system_sent = False
+            if self._turn is not None:
+                self.ui.put(("session_replaced", None))
+                self.ui.put(("system",
+                             "⚠ Previous AntiGravity conversation wasn't found — starting fresh "
+                             "on the next message."))
+                self._finish_turn({"status": "ERROR", "error": tail}, quiet=True)
+            elif was_resume:
+                self.ui.put(("resume_failed", None))
+                self.ui.put(("system",
+                             "⚠ Previous AntiGravity conversation wasn't found — starting fresh "
+                             "on the next message."))
+            else:
+                self.ui.put(("session_replaced", None))
+                self.ui.put(("system",
+                             "⚠ Previous AntiGravity conversation wasn't found — starting fresh "
+                             "on the next message."))
+            return
         if self._conversation_id:
             self._resume_id = self._conversation_id
         if self._turn is not None:
@@ -1519,10 +1620,10 @@ class AgyWorker(threading.Thread):
             if cancelled:
                 self._finish_turn({"status": "ERROR", "error": "interrupted"})
             else:
-                tail = "\n".join(list(self._stderr_tail)[-4:])
+                short_tail = "\n".join(list(self._stderr_tail)[-4:])
                 msg = f"AntiGravity exited unexpectedly (code {rc})."
-                if tail:
-                    msg += f"\n{tail}"
+                if short_tail:
+                    msg += f"\n{short_tail}"
                 self.ui.put(("error", msg))
                 self._finish_turn({"status": "ERROR", "error": msg}, quiet=True)
 

@@ -354,6 +354,10 @@ def test_missing_cli_wins_over_the_empty_conversation_rule(overlay, monkeypatch)
     ("codex", {"claude": True, "codex": False}, "claude", True),    # codex uninstalled
     ("claude", {"claude": False, "codex": True}, "codex", True),    # Codex-only machine
     ("codex", {"claude": False, "codex": False}, "codex", False),   # neither: keep the wish
+    ("agy", {"claude": True, "codex": True, "agy": True}, "agy", False),
+    ("agy", {"claude": False, "codex": False, "agy": True}, "agy", False),
+    ("agy", {"claude": True, "codex": False, "agy": False}, "claude", True),
+    ("agy", {"claude": False, "codex": True, "agy": False}, "codex", True),
 ])
 def test_startup_opens_on_an_installed_agent(wanted, ok, expect, noted):
     got, note = co._resolve_startup_provider(wanted, ok)

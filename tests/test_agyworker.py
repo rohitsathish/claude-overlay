@@ -386,6 +386,7 @@ def test_worker_streams_events_dedupes_tools_and_resumes(monkeypatch, tmp_path):
             if msg.get("event") != "user":
                 continue
             txt = msg["message"]["content"][0]["text"]
+            assert "--dangerously-skip-permissions" in args
             sys.stdout.write("not json noise\\n")
             sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv_id, "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file", "tool_info": {"parameters": {"Path": "notes.md"}}}}) + "\\n")
             sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv_id, "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file", "tool_info": {"parameters": {"Path": "notes.md"}}}}) + "\\n")
@@ -419,4 +420,71 @@ def test_worker_streams_events_dedupes_tools_and_resumes(monkeypatch, tmp_path):
         assert "Echo: after resume" in "".join(p for k, p in evts2 if k == "delta")
     finally:
         w.shutdown()
-        w.join(timeout=3.0)
+        w.join(timeout=3)
+
+
+def test_normalize_permission_mode_maps_claude_modes(monkeypatch):
+    monkeypatch.setattr(aw, "AGY_PERMISSION_MODE", "dangerously-skip-permissions")
+    assert aw.normalize_permission_mode("bypassPermissions") == "dangerously-skip-permissions"
+    assert aw.normalize_permission_mode("acceptEdits") == "accept-edits"
+    assert aw.normalize_permission_mode("default") == "dangerously-skip-permissions"
+    assert aw.normalize_permission_mode("bypassPermissions", read_only=True) == "plan"
+    assert aw.normalize_permission_mode("auto") == "auto"
+    assert aw.normalize_permission_mode("unknown-mode") == "dangerously-skip-permissions"
+
+
+def test_resume_pending_mismatch_emits_resume_lost():
+    ui_q = queue.Queue()
+    w = aw.AgyWorker(ui_q)
+    w._conversation_id = "conv-old"
+    w._resume_pending = True
+    w._on_event({"event": "init", "conversation_id": "conv-new", "init": {}})
+    evts = [ui_q.get_nowait() for _ in range(ui_q.qsize())]
+    assert ("resume_lost", None) in evts
+    assert w._conversation_id == "conv-new"
+    assert w._resume_pending is False
+
+
+def test_idle_exit_missing_conversation_emits_resume_failed():
+    ui_q = queue.Queue()
+    w = aw.AgyWorker(ui_q)
+    w._conversation_id = "conv-gone"
+    w._resume_id = "conv-gone"
+    w._resume_pending = True
+    w._stderr_tail.append('conversation "conv-gone" not found')
+    w._on_exit(1)
+    evts = [ui_q.get_nowait() for _ in range(ui_q.qsize())]
+    assert ("resume_failed", None) in evts
+    assert w._conversation_id is None and w._resume_id is None
+
+
+def test_pdf_text_respects_max_inline_doc_bytes(monkeypatch, tmp_path):
+    pdf = tmp_path / "huge.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    monkeypatch.setattr(aw, "MAX_INLINE_DOC_BYTES", 4)
+    assert aw._pdf_text(pdf, 0) == ("", 0)
+
+
+def test_remember_attach_dirs_tracks_external_parents(tmp_path):
+    ext = tmp_path / "external_docs"
+    ext.mkdir()
+    doc = ext / "spec.pdf"
+    doc.write_bytes(b"%PDF")
+    w = aw.AgyWorker(queue.Queue())
+    w._remember_attach_dirs([str(doc)])
+    assert str(ext.resolve()) in w._extra_add_dirs
+    assert str(ext.resolve()) in w._current_launch_sig()[3]
+
+
+def test_interrupt_proc_skips_stale_generation(monkeypatch):
+    calls = []
+    monkeypatch.setattr(aw, "_terminate_tree", lambda proc, force=False: calls.append((proc, force)))
+    w = aw.AgyWorker(queue.Queue())
+    t1 = object()
+    w._gen = 2
+    w._turn = object()
+    w._interrupt_proc("proc-1", gen=1, turn_obj=t1)
+    w._interrupt_proc("proc-1", gen=2, turn_obj=t1)
+    assert calls == []
+    w._interrupt_proc("proc-1", gen=2, turn_obj=w._turn)
+    assert calls == [("proc-1", False)]

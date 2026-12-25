@@ -286,6 +286,67 @@ def test_settings_popover_opens_and_closes(overlay):
     assert overlay._settings_panel is None
 
 
+def test_settings_popover_fits_short_window_and_escape_priority(overlay):
+    overlay.root.geometry(f"{co.UI_WIN_MIN[0]}x{co.UI_WIN_MIN[1]}+40+40")
+    overlay.root.update_idletasks()
+    overlay._gear_menu()
+    panel = overlay._settings_panel
+    assert panel is not None
+    panel.update_idletasks()
+    top_y = int(panel.place_info()["y"])
+    panel_h = int(panel.place_info()["height"])
+    assert top_y >= overlay.px(co.UI_TITLEBAR_H)
+    assert top_y + panel_h <= overlay.root.winfo_height()
+
+    # Escape dismisses popover first even while busy / queued (does not Stop or drop queue).
+    overlay._queue = [{"text": "keep me", "images": [], "docs": []}]
+    overlay._set_busy(True)
+    assert overlay._on_escape() == "break"
+    assert overlay._settings_panel is None
+    assert overlay.busy is True
+    assert len(overlay._queue) == 1
+
+    # Same Escape priority for mid-chat switch card.
+    overlay._show_switch_prompt("agy", streaming=True)
+    assert overlay._on_escape() == "break"
+    assert overlay._switch_panel is None
+    assert overlay.busy is True
+    overlay._set_busy(False)
+    overlay._queue = []
+
+
+def test_settings_popover_outside_click_dismisses(overlay):
+    overlay._gear_menu()
+    assert overlay._settings_panel is not None
+    overlay._on_outside_click(type("E", (), {"widget": overlay.chat})())
+    assert overlay._settings_panel is None
+
+
+def test_handoff_context_retry_does_not_duplicate_user_turn(overlay):
+    overlay.auto_shot = False
+    _type(overlay, "Q1")
+    overlay._send_or_stop()
+    overlay._handle("delta", "A1")
+    overlay._handle("result", {"is_error": False, "subtype": "success"})
+    overlay._handle("turn_done", None)
+
+    assert overlay.switch_provider("agy", mode="transfer") is True
+    overlay.worker.calls.clear()
+    _type(overlay, "Q2")
+    overlay._send_or_stop()
+    overlay._handle("result", {"is_error": True, "subtype": "rate_limit_error", "result": "limit"})
+    overlay._handle("turn_done", None)
+    assert overlay._handoff_pending is True
+    assert [m["text"] for m in overlay._chat_history] == ["Q1", "A1"]
+
+    # Re-sending Q2 must include Q1/A1 handoff again and record Q2 once.
+    overlay.worker.calls.clear()
+    overlay._send_or_stop()
+    prompt = [c[1][0] for c in overlay.worker.calls if c[0] == "ask"][0]
+    assert "Q1" in prompt and "A1" in prompt and "Q2" in prompt
+    assert [m["text"] for m in overlay._chat_history] == ["Q1", "A1", "Q2"]
+
+
 @pytest.mark.parametrize("w,h,expect_short", [
     (340, 480, True),
     (440, 640, True),

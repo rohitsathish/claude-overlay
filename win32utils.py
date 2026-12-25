@@ -745,8 +745,7 @@ def _tray_add(nid):
         if _tray.get("nid") is not nid:
             return False
         ok = _shell_notify(0, nid)                                    # NIM_ADD
-        if ok:
-            _tray["shown"] = True
+        _tray["shown"] = bool(ok)
         return ok
 
 
@@ -806,12 +805,23 @@ def remove_tray_icon():
 
 
 def _tray_thread(*args):
+    import threading
+    me = threading.current_thread()
     try:
         _tray_run(*args)
     except Exception:
         pass
     finally:
-        _tray.pop("hwnd", None)
+        if _tray_lock is not None:
+            with _tray_lock:
+                if _tray.get("thread") is me:
+                    _tray.clear()
+                else:
+                    _tray.pop("hwnd", None)
+        elif _tray.get("thread") is me:
+            _tray.clear()
+        else:
+            _tray.pop("hwnd", None)
 
 
 def _tray_run(on_click, on_show, on_hide, on_quit, is_visible, tooltip, icon):
