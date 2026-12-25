@@ -626,10 +626,10 @@ THEMES = {
 }
 
 # ── Codex mode ──────────────────────────────────────────────────────────────
-# The titlebar's Claude ⇄ Codex switch swaps the agent behind the overlay for the `codex`
-# CLI (driven over `codex app-server`, the same JSON-RPC protocol the Codex desktop app and
-# IDE extension use — see codexworker.py) and re-skins the expanded window to match it.
-# The collapsed orb keeps its Clawd artwork either way.
+# The titlebar's provider switch swaps the agent behind the overlay between Claude, Codex
+# (`codex app-server`, see codexworker.py), and AntiGravity (`agy` stream-json, see
+# agyworker.py), and re-skins the expanded window to match. The collapsed orb keeps its
+# Clawd artwork either way.
 PROVIDER = "claude"             # startup default; the remembered switch position wins
 CODEX_MODEL = ""                # "" → whatever ~/.codex/config.toml (or the account) picks
 CODEX_EFFORT = "low"            # the overlay's own default, for the same reason EFFORT is
@@ -694,6 +694,94 @@ CODEX_THEMES = {
 FONT_CODEX_TITLE = ["Segoe UI Variable Display", "Segoe UI Semibold", "Segoe UI"]
 if IS_MAC:
     FONT_CODEX_TITLE = ["Helvetica Neue", "PingFang TC"]
+
+# ── AntiGravity mode (agy CLI) ───────────────────────────────────────────────
+AGY_MODEL = "gemini-4-hydrogen"   # family (uses AGY_EFFORT) or concrete id from `agy models`
+AGY_EFFORT = "low"                # quick overlay turnaround; "" / "auto" picks catalog default
+AGY_PERMISSION_MODE = "dangerously-skip-permissions"
+                                  # full-access mode ("dangerously-skip-permissions", "auto",
+                                  # "accept-edits", or "plan"). Read-only toggle always uses "plan".
+AGY_EFFORT_LEVELS = [("Low", "low"), ("Medium", "medium"), ("High", "high"),
+                     ("Extra high", "xhigh"), ("Auto (model default)", "auto")]
+# Built-in offline fallback matching live `agy models` output (used only when `agy models`
+# fails and no cache exists yet). Live `agy models` always takes precedence and is cached.
+AGY_FALLBACK_MODELS = [
+    ("gemini-4-neon-high", "Gemini Neon (High)"),
+    ("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
+    ("gemini-4-neon-medium", "Gemini Neon (Medium)"),
+    ("gemini-4-neon-low", "Gemini Neon (Low)"),
+    ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
+    ("gemini-4-carbon-high", "Gemini Carbon (High)"),
+    ("gemini-4-carbon-low", "Gemini Carbon (Low)"),
+    ("gemini-helium-high", "Gemini Helium (High)"),
+    ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
+    ("gemini-helium-medium", "Gemini Helium (Medium)"),
+    ("gemini-helium-low", "Gemini Helium (Low)"),
+    ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
+    ("gemini-4-hydrogen-xhigh", "Gemini Hydrogen (XHigh)"),
+    ("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"),
+    ("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)"),
+    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+    ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+    ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
+    ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
+    ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
+    ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
+    ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
+    ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
+]
+AGY_SYSTEM_APPEND = SYSTEM_APPEND.replace(
+    "never use a structured multiple-choice question tool",
+    "never use the ask_question, ask_permission, or any structured question tool")
+
+# AntiGravity palettes — same collision pattern as THEMES and CODEX_THEMES so _recolor
+# maps every widget role-for-role cleanly (light: field == on_accent, user_card == hover;
+# dark: border == sel).
+AGY_THEMES = {
+    "light": {
+        "bg": "#F7FAFA", "field": "#FFFFFF", "user_card": "#E6F2F2",
+        "text": "#132024", "muted": "#4E6168", "faint": "#85969C",
+        "accent": "#0F766E", "accent_hi": "#0D5E58", "on_accent": "#FFFFFF",
+        "border": "#D9E4E6", "tool_bg": "#EDF4F4", "err": "#C93B3B",
+        "sel": "#CBE8E5", "hover": "#E6F2F2",
+        "warn": "#C47A00", "menu_hi": "#E6F2F2", "on_menu_hi": "#132024",
+    },
+    "dark": {
+        "bg": "#11181B", "field": "#182125", "user_card": "#1F3136",
+        "text": "#E6F0F2", "muted": "#9AB0B6", "faint": "#647980",
+        "accent": "#2DD4BF", "accent_hi": "#5EEAD4", "on_accent": "#FFFFFF",
+        "border": "#26363C", "tool_bg": "#172327", "err": "#F87171",
+        "sel": "#26363C", "hover": "#1D2A2F",
+        "warn": "#F5A623", "menu_hi": "#1F3136", "on_menu_hi": "#E6F0F2",
+    },
+}
+
+# Max characters of prior conversation transcript included on the first prompt after a
+# mid-chat "Transfer context" provider switch (keeps handoff compact and bounded).
+MAX_HANDOFF_CHARS = _env_int("CLAUDE_OVERLAY_MAX_HANDOFF_CHARS", 12_000, 1_000, 60_000)
+
+# ── Centralized UI layout tokens (logical px, scaled by Overlay.px) ──────────
+# 4px/8px rhythm shared across titlebar, transcript, composer, status rows, and popovers.
+UI_SPACE_XS = 4
+UI_SPACE_SM = 8
+UI_SPACE_MD = 12
+UI_SPACE_LG = 16
+UI_SPACE_XL = 20
+
+UI_WIN_DEFAULT = (440, 640)
+UI_WIN_MIN = (330, 320)
+UI_TITLEBAR_H = 46
+UI_SWITCH_H = 26
+UI_INPUT_H = 64
+UI_SEND_R = 15
+UI_RAD_CARD = 10
+UI_RAD_INPUT = 14
+UI_RAD_CHIP = 8
+UI_RAD_BTN = 7
+UI_RAD_MODAL = 12
+UI_EDGE_PX = 6
+UI_CORNER_PX = 15
+UI_USER_BUBBLE_MAX_W = 580
 
 # ── per-machine overrides: config.json ──────────────────────────────────────
 # Every constant above is a COMMITTED default — editing this file to taste dirties the
@@ -822,12 +910,16 @@ _USER_CONFIG_KEYS = {
     "OVERLAY_AUTO_UPDATE": _v_bool,            # false = the overlay's own notice + button only
     "TELEMETRY": _v_bool,                      # false = never send the anonymous usage ping
     "TELEMETRY_URL": _v_telemetry_url,         # "" = no endpoint; https only, see telemetry.state
-    # Codex mode (the titlebar Claude ⇄ Codex switch)
-    "PROVIDER": _v_choice("claude", "codex"),  # seeds the first launch; the switch remembers
+    # Providers (the titlebar Claude | Codex | AntiGravity switch)
+    "PROVIDER": _v_choice("claude", "codex", "agy"),  # seeds the first launch; the switch remembers
     "CODEX_MODEL": _v_str,
     "CODEX_EFFORT": _v_choice("", "auto", "low", "medium", "high", "xhigh", "max", "ultra"),
     "CODEX_SANDBOX": _v_choice("workspace-write", "danger-full-access"),
     "CODEX_APPROVALS_REVIEWER": _v_choice("auto_review", "user"),
+    "AGY_MODEL": _v_str,
+    "AGY_EFFORT": _v_choice("", "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
+    "AGY_PERMISSION_MODE": _v_choice("dangerously-skip-permissions", "auto", "accept-edits", "plan"),
+    "MAX_HANDOFF_CHARS": _v_num(1_000, 60_000, int),
     "TEAMCLAUDE": _v_bool,                     # false = never route through a local TeamClaude
     "TEAMCLAUDE_URL": _v_str,
     # capture

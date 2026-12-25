@@ -87,7 +87,7 @@ _AUTH_ERROR_MARKERS = (
     # work for Claude Code. Flagging it lets _auth_recycle look for TeamClaude once more and
     # reconnect through it when it is running.
     "disabled claude subscription access",
-    "organization has disabled",
+    "organization has disabled claude subscription",
 )
 
 

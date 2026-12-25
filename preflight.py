@@ -209,6 +209,17 @@ def _codex_cli_path():
     return shutil.which("codex", path=os.pathsep.join(extra + [os.environ.get("PATH", "")]))
 
 
+def _agy_cli_path():
+    """Where the `agy` CLI is, reusing agyworker's cross-platform discovery."""
+    try:
+        import agyworker
+        cmd = agyworker.agy_command()
+        return cmd[0] if cmd else None
+    except Exception:
+        import shutil
+        return shutil.which("agy")
+
+
 def check():
     """Every environment problem we can name, worst first. Pure inspection — nothing here
     starts the app, opens a window or contacts the network."""
@@ -226,7 +237,8 @@ def check():
     # modules at their old version or absent; the app then dies on `import authstate`
     # with no window. Checked as files, so it reports even when nothing is importable.
     platform_layer = "macutils.py" if sys.platform == "darwin" else "win32utils.py"
-    missing = [m for m in ("config.py", "worker.py", "debuglog.py", platform_layer,
+    missing = [m for m in ("config.py", "worker.py", "codexworker.py", "agyworker.py",
+                           "debuglog.py", platform_layer,
                            "screengeom.py", "modelresolve.py", "cliupdate.py",
                            "authstate.py", "crashreport.py", "usage.py", "teamclaude.py",
                            "singleinstance.py")
@@ -360,8 +372,7 @@ def check():
             "will fail",
             "Install it (npm install -g @anthropic-ai/claude-code) and sign in with "
             "`claude` once in a terminal."))
-    # WARN, never FAIL: Codex is the other half of the titlebar switch, but Claude mode
-    # doesn't touch it — a machine without it still has a working overlay.
+    # WARN, never FAIL: Codex is optional; Claude mode doesn't touch it.
     if not _codex_cli_path():
         problems.append(Problem(
             WARN, "codex-cli",
@@ -370,6 +381,14 @@ def check():
             "Install it (npm install -g @openai/codex, needs Node.js 18+) and sign in with "
             "`codex login` once in a terminal - or double-click install-codex.cmd in the "
             "app folder, which does both."))
+    # WARN, never FAIL: AntiGravity is optional too.
+    if not _agy_cli_path():
+        problems.append(Problem(
+            WARN, "agy-cli",
+            "the `agy` CLI isn't installed - Claude and Codex still work, but the "
+            "AntiGravity option has nothing to drive",
+            "Install AntiGravity CLI (e.g. via WinGet `winget install Google.AntigravityCLI`) "
+            "and sign in with `agy login` once in a terminal."))
 
     problems.sort(key=lambda p: 0 if p.level == FAIL else 1)
     return problems

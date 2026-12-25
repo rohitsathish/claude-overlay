@@ -123,10 +123,10 @@ def _file_version():
 # the real class in _worker_import rather than assigning the global — assigning it would
 # race that patch and could hand a test a real worker with a real `claude` connection.
 ClaudeWorker = None
-# The Codex agent behind the titlebar switch — a patch point exactly like ClaudeWorker. Its
-# module is stdlib-only (no SDK chain to hide), so it is imported with the UI below and only
-# looked up here when the switch, or a remembered "codex", asks for it.
+# The Codex & AntiGravity agents behind the titlebar switch — patch points exactly like
+# ClaudeWorker. Both modules are stdlib-only (no SDK chain to hide).
 CodexWorker = None
+AgyWorker = None
 _worker_import = {}                # "cls" on success, "err" on failure — set exactly once
 _worker_ready = threading.Event()
 
@@ -160,6 +160,7 @@ try:
     else:
         from win32utils import *
         from win32utils import _user32, _gdi32
+    import agyworker
     import authstate
     import codexworker
     import modelresolve
@@ -174,7 +175,10 @@ except Exception as _e:
 # ───────────────────────────── the overlay UI ─────────────────────────────
 PLACEHOLDER = "Reply to Claude…"
 CODEX_PLACEHOLDER = "Ask Codex anything…"
-PROVIDERS = (("claude", "Claude"), ("codex", "Codex"))   # the titlebar switch, left to right
+AGY_PLACEHOLDER = "Ask AntiGravity anything…"
+PROVIDERS = (("claude", "Claude"), ("codex", "Codex"), ("agy", "AntiGravity"))
+_PROVIDER_SHORT = {"claude": "Claude", "codex": "Codex", "agy": "AGY"}
+_PROVIDER_IDS = tuple(k for k, _ in PROVIDERS)
 TOOL_ICONS = {
     "Read": "▤", "Write": "✎", "Edit": "✎", "MultiEdit": "✎", "NotebookEdit": "✎",
     "Bash": "❯", "BashOutput": "❯", "KillShell": "❯", "PowerShell": "❯",
@@ -583,22 +587,26 @@ def _startup_provider():
     """Which agent this launch starts with: the remembered titlebar switch over the config
     default (PROVIDER), like every other remembered toggle."""
     saved = _load_state().get("provider")
-    if saved in ("claude", "codex"):
+    if saved in _PROVIDER_IDS:
         return saved
-    return PROVIDER if PROVIDER in ("claude", "codex") else "claude"
+    return PROVIDER if PROVIDER in _PROVIDER_IDS else "claude"
 
 
 def _resolve_startup_provider(wanted, cli_ok):
     """(provider to open on, note or None). The remembered agent wins — unless its CLI is
-    gone and the other one is installed, in which case opening on it would greet the user
-    with an error they can't act on from here. Neither installed → keep the wish; its
-    worker then says exactly what to install."""
-    other = "claude" if wanted == "codex" else "codex"
-    if cli_ok.get(wanted, True) or not cli_ok.get(other, False):
+    gone and another installed provider is available. None installed → keep the wish."""
+    if cli_ok.get(wanted, True):
+        return wanted, None
+    alt = next((p for p in _PROVIDER_IDS if p != wanted and cli_ok.get(p, False)), None)
+    if alt is None:
         return wanted, None
     names = dict(PROVIDERS)
-    cli = "Codex CLI (`codex`)" if wanted == "codex" else "Claude Code CLI (`claude`)"
-    return other, f"⇄ Opened in {names[other]} — the {cli} isn't installed on this PC."
+    cli_labels = {
+        "claude": "Claude Code CLI (`claude`)",
+        "codex": "Codex CLI (`codex`)",
+        "agy": "AntiGravity CLI (`agy`)",
+    }
+    return alt, f"⇄ Opened in {names[alt]} — the {cli_labels.get(wanted, wanted)} isn't installed on this PC."
 
 
 # Every reasoning level a Codex model has been seen to advertise. The ⚡ menu offers what the
@@ -607,39 +615,112 @@ _CODEX_EFFORTS = {"", "auto", "none", "minimal", "low", "medium", "high", "xhigh
                   "ultra"}
 _CODEX_EFFORT_LABELS = {"none": "None", "minimal": "Minimal", "low": "Low", "medium": "Medium",
                         "high": "High", "xhigh": "Extra high", "max": "Max", "ultra": "Ultra"}
+_AGY_EFFORTS = {"", "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
+_AGY_EFFORT_LABELS = {"none": "None", "minimal": "Minimal", "low": "Low", "medium": "Medium",
+                      "high": "High", "xhigh": "Extra high", "max": "Max"}
 
 
 def _model_state_key(provider):
     """Where the model picked from the statusline menu is remembered, per agent."""
-    return "codex_model" if provider == "codex" else "model"
+    if provider == "codex":
+        return "codex_model"
+    if provider == "agy":
+        return "agy_model"
+    return "model"
+
+
+def _effort_state_key(provider):
+    if provider == "codex":
+        return "codex_effort"
+    if provider == "agy":
+        return "agy_effort"
+    return "effort"
 
 
 def _startup_model(provider="claude"):
     """The model picked from the statusline menu last time, so a relaunch keeps it rather
-    than going back to the configured MODEL / CODEX_MODEL (which only seeds the first
-    launch). Claude's is honoured only if the menu still offers it; Codex's list arrives
-    from the CLI after launch, so any plausible model id is passed on and Codex vets it."""
+    than going back to the configured default. Claude's is honoured only if the menu still
+    offers it; Codex's and AntiGravity's lists arrive dynamically after launch."""
     saved = _load_state().get(_model_state_key(provider))
     if not isinstance(saved, str) or not saved or len(saved) > 100:
         return None
-    if provider == "codex":
+    if provider in ("codex", "agy"):
         return saved if re.fullmatch(r"[\w.:\[\]/-]+", saved) else None
     return saved if saved in {v for _, v in MODELS} else None
 
 
 def _startup_effort(provider="claude"):
-    """The effort to LAUNCH the worker with: the remembered ⚡ choice — a deliberate user
-    choice, like Read-only and Window-only — over the config default, which seeds the
-    first launch. Only a level the menu can offer is honoured: a hand-edited or stale
-    state.json must not launch the CLI with a flag value it would reject. Each agent
-    remembers its own: Codex's levels are a different vocabulary."""
+    """The effort to LAUNCH the worker with: the remembered ⚡ choice over the config default."""
     if provider == "codex":
         saved = _load_state().get("codex_effort")
         return saved if isinstance(saved, str) and saved in _CODEX_EFFORTS else CODEX_EFFORT
+    if provider == "agy":
+        saved = _load_state().get("agy_effort")
+        return saved if isinstance(saved, str) and saved in _AGY_EFFORTS else AGY_EFFORT
     saved = _load_state().get("effort")
     if isinstance(saved, str) and saved in {v for _, v in EFFORT_LEVELS}:
         return saved
     return EFFORT
+
+
+def _format_handoff_context(history, max_chars=None):
+    """Build a compact, structured transcript of prior turns for a mid-chat provider switch.
+
+    Walks backward from the newest turn so the most recent context is always preserved
+    when capping length; drops oldest turns with an explicit omission notice."""
+    if not history:
+        return ""
+    budget = MAX_HANDOFF_CHARS if max_chars is None else max(200, int(max_chars))
+    names = dict(PROVIDERS)
+    rendered = []
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        role = entry.get("role")
+        text = str(entry.get("text") or "").strip()
+        if not text:
+            continue
+        prov = names.get(entry.get("provider"), "")
+        if role == "user":
+            tag = "User"
+        elif role == "assistant":
+            tag = f"Assistant ({prov})" if prov else "Assistant"
+        else:
+            continue
+        rendered.append((tag, text))
+    if not rendered:
+        return ""
+    header = (
+        "[Conversation context transferred from the previous chat session. "
+        "Continue naturally from this context without repeating this block.]\n"
+    )
+    footer = "\n[End of transferred context — respond to the new message below.]"
+    inner_budget = max(100, budget - len(header) - len(footer) - 80)
+
+    kept = []
+    used = 0
+    for idx in range(len(rendered) - 1, -1, -1):
+        tag, text = rendered[idx]
+        chunk = f"{tag}: {text}"
+        sep = 2 if kept else 0
+        if used + sep + len(chunk) <= inner_budget:
+            kept.append(chunk)
+            used += sep + len(chunk)
+            continue
+        if not kept:
+            # Always keep the tail of the latest turn rather than sending an empty handoff.
+            room = max(40, inner_budget - len(tag) - 24)
+            kept.append(f"{tag}: … [truncated]\n{text[-room:]}")
+            used = len(kept[0])
+        break
+    omitted = len(rendered) - len(kept)
+    kept.reverse()
+    parts = [header]
+    if omitted > 0:
+        parts.append(f"[… {omitted} earlier message{'s' if omitted != 1 else ''} omitted for brevity …]\n\n")
+    parts.append("\n\n".join(kept))
+    parts.append(footer)
+    return "".join(parts)
 
 
 # The ⚙ menu's auto-hide choices, in seconds (0 = off).
@@ -669,6 +750,7 @@ _WORKER_EVENTS = frozenset({
     "turn_done", "session", "resumed", "resume_failed", "resume_lost", "compacting",
     "compact_done", "auto_compacted", "session_replaced", "error", "result", "status",
     "permission_mode", "effort", "system", "codex_models", "codex_quota", "codex_sandbox",
+    "codex_auth", "agy_models", "agy_quota", "agy_auth",
     "approval", "approval_resolved"})
 
 # What _recolor walks: the colour options a Tk widget can carry, a canvas item can carry, and
@@ -722,13 +804,19 @@ _MAC_CURSORS = {"size_ns": "resizeupdown", "size_we": "resizeleftright",
                 "size_nw_se": "resizebottomright", "size_ne_sw": "resizebottomleft"}
 _MAC_EDGE_CURSORS = {"nw": "resizetopleft", "ne": "resizetopright",
                      "sw": "resizebottomleft", "se": "resizebottomright"}
+_X11_CURSORS = {"size_ns": "sb_v_double_arrow", "size_we": "sb_h_double_arrow",
+                "size_nw_se": "bottom_right_corner", "size_ne_sw": "bottom_left_corner"}
+_X11_EDGE_CURSORS = {"nw": "top_left_corner", "ne": "top_right_corner",
+                     "sw": "bottom_left_corner", "se": "bottom_right_corner"}
 
 
 def _cursor(name, corner=None):
     """A cursor name this platform's Tk accepts (an unknown one raises at widget creation)."""
-    if not IS_MAC:
-        return name
-    return _MAC_EDGE_CURSORS.get(corner) or _MAC_CURSORS.get(name, name)
+    if IS_MAC:
+        return _MAC_EDGE_CURSORS.get(corner) or _MAC_CURSORS.get(name, name)
+    if sys.platform.startswith("linux"):
+        return _X11_EDGE_CURSORS.get(corner) or _X11_CURSORS.get(name, name)
+    return name
 
 
 def round_rect(c, x1, y1, x2, y2, r, **kw):
@@ -761,18 +849,27 @@ class Overlay:
         self.provider = _startup_provider()
         self._cli_ok = {p: self._cli_available(p) for p, _ in PROVIDERS}
         self.provider, self._startup_note = _resolve_startup_provider(self.provider, self._cli_ok)
-        if self.provider == "codex":
+        if self.provider != "claude":
             T.clear()
-            T.update(self._palette_for("codex"))
+            T.update(self._palette_for(self.provider))
         self._worker_gen = 0               # bumped per worker; see _WorkerSink
         self._sink_lock = threading.Lock()
         self._switching = False            # re-entrancy guard for switch_provider
         self._codex_models = []            # [{id, label, efforts, …}] from codexworker
         self._codex_sandbox = None         # the sandbox Codex actually runs in (worker-reported)
+        self._agy_models = []              # [{id, label, family_id, family_label, effort}]
+        self._agy_pools = {}               # {"gemini": {...}, "claude_gpt": {...}}
         self._approval_cards = {}          # pending Codex approval id → its in-chat card
         self._has_turns = False            # something was asked (or resumed) in THIS conversation
-                                           # — from then on the switch is locked until Clear
-        self._lock_told = 0.0              # when the "Clear first" note last showed (no spam)
+        self._chat_history = []            # canonical turns for cross-provider context transfer
+        self._handoff_pending = False      # next outgoing prompt includes _chat_history
+        self._handoff_from = None          # provider switched away from during transfer
+        self._handoff_in_flight = None     # {"from": ..., "user_idx": ...} until turn succeeds
+        self._turn_history_added = False   # one canonical assistant entry per turn
+        self._switch_panel = None          # active mid-chat switch choice overlay frame
+        self._settings_panel = None        # active in-overlay Settings popover frame
+        self._entry_focused = False        # drives subtle focus border on composer
+        self._lock_told = 0.0              # throttles repeated notices
         self.effort = _startup_effort(self.provider)   # the ⚡ level the worker is LAUNCHED with; the
                                           # statusline menu changes it via the worker
                                           # (confirmed async) and confirmed changes persist
@@ -995,7 +1092,7 @@ class Overlay:
         if START_HIDDEN:                       # a sign-in launch: wait for the hotkey. Withdrawn
             self.root.withdraw()               # before the first update() below can map it, and
             self.visible = False               # every startup step that shows it checks this flag
-        w, h = self.px(420), self.px(620)
+        w, h = self.px(UI_WIN_DEFAULT[0]), self.px(UI_WIN_DEFAULT[1])
         if IS_MAC:
             _mons = enumerate_monitors()                # primary first
             _l, wa_top, wa_right, _b = _mons[0]["work"] if _mons else (0, 0, 1440, 900)
@@ -1016,7 +1113,7 @@ class Overlay:
             self.root.attributes("-topmost", True)    # Tk 8.6 drops it with the title bar
             self.root.geometry(f"{w}x{h}+{x}+{y}")
             configure_window()
-        self.root.minsize(self.px(330), self.px(300))
+        self.root.minsize(self.px(UI_WIN_MIN[0]), self.px(UI_WIN_MIN[1]))
 
         avail = set(tkfont.families())
         pick = lambda cands: next((c for c in cands if c in avail), cands[-1])
@@ -1110,7 +1207,7 @@ class Overlay:
         # millisecond-scale race nobody will ever lose, but disabled-while-building makes
         # it not a race at all, and it costs two lines. (-disabled is Windows-specific Tk,
         # which this whole app already is.)
-        if not IS_MAC:                         # Tk's macOS port has no -disabled
+        if sys.platform == "win32":            # -disabled is Windows-only Tk
             self.root.attributes("-disabled", True)
         try:
             self.root.update_idletasks()
@@ -1119,7 +1216,7 @@ class Overlay:
             self.worker.start()
             self._apply_remembered_model()   # the remembered menu pick, over the configured model
         finally:
-            if not IS_MAC:
+            if sys.platform == "win32":
                 self.root.attributes("-disabled", False)
         if IS_MAC:
             self._mac_setup()
@@ -1128,6 +1225,7 @@ class Overlay:
         self.root.bind("<Configure>", self._on_configure)
         self.root.bind("<Map>", self._on_map, add="+")   # restore (incl. from taskbar) re-asserts the frameless look
         self.root.bind("<FocusIn>", self._on_focus_in, add="+")  # taskbar-click / alt-tab activation → raise above topmost peers
+        self.root.bind_all("<Button-1>", self._on_outside_click, add="+")
         self.root.after(170, self._apply_region)
         self.root.after(180, self._apply_share_visibility)
         self.root.after(220, self._install_taskbar_button)
@@ -1213,6 +1311,8 @@ class Overlay:
         still produces the dialog that names update.cmd rather than a blank window."""
         if self.provider == "codex":
             cls = CodexWorker or codexworker.CodexWorker
+        elif self.provider == "agy":
+            cls = AgyWorker or agyworker.AgyWorker
         else:
             cls = ClaudeWorker
             if cls is None:
@@ -1225,40 +1325,85 @@ class Overlay:
             sink = _WorkerSink(self.ui_q, self, self._worker_gen)
         return cls(sink, permission_mode=mode, effort=self.effort)
 
-    # ── Claude ⇄ Codex ──
+    # ── Provider switching (Claude | Codex | AntiGravity) ──
     def _provider_name(self):
-        return "Codex" if getattr(self, "provider", "claude") == "codex" else "Claude"
+        return dict(PROVIDERS).get(getattr(self, "provider", "claude"), "Claude")
 
     @staticmethod
     def _palette_for(provider):
-        src = CODEX_THEMES if provider == "codex" else THEMES
+        if provider == "codex":
+            src = CODEX_THEMES
+        elif provider == "agy":
+            src = AGY_THEMES
+        else:
+            src = THEMES
         return dict(src.get(THEME, src["light"]))
 
     @staticmethod
     def _claude_palette():
         """Claude's colours whatever the switch says — the collapsed orb keeps its Clawd
-        look in both modes."""
+        look in all modes."""
         return THEMES.get(THEME, THEMES["light"])
 
     def _placeholder(self):
-        return CODEX_PLACEHOLDER if self.provider == "codex" else PLACEHOLDER
+        if self.provider == "codex":
+            return CODEX_PLACEHOLDER
+        if self.provider == "agy":
+            return AGY_PLACEHOLDER
+        return PLACEHOLDER
 
-    def switch_provider(self, target, force=False):
-        """The titlebar switch: swap the agent and re-skin the window in place, no relaunch.
+    def _commit_partial_turn_to_history(self):
+        """Record an in-progress streamed reply before interrupting for a context transfer."""
+        raw = (getattr(self, "_turn_raw", "") or "").strip()
+        if raw and not getattr(self, "_turn_history_added", False):
+            self._turn_history_added = True
+            self._chat_history.append({
+                "role": "assistant",
+                "provider": self.provider,
+                "text": raw + " [stopped]",
+            })
 
-        A Claude conversation can't continue under Codex (or back), so the switch is a Clear
-        plus a new agent: the old worker is cut off — its sink stops forwarding and whatever
-        it had already queued is purged, so the tail of a stream can't land in the new chat —
-        the transcript is wiped the way Clear wipes it, the palette is swapped and every
-        widget already on screen recoloured (see _recolor), and a fresh worker starts in the
-        same Read-only state. Typed text and queued attachments stay put. Remembered for the
-        next launch, like every other toggle.
+    def _rollback_failed_handoff(self):
+        info = getattr(self, "_handoff_in_flight", None)
+        if not info:
+            return
+        self._handoff_in_flight = None
+        if not getattr(self, "_turn_history_added", False):
+            idx = info.get("user_idx")
+            if isinstance(idx, int) and idx == len(self._chat_history) - 1:
+                if self._chat_history[idx].get("role") == "user":
+                    self._chat_history.pop(idx)
+            self._handoff_pending = True
+            self._handoff_from = info.get("from")
 
-        Only an EMPTY conversation can change hands (see _switch_locked): once something has
-        been asked, switching would throw the conversation away mid-thought, so the user is
-        told to Clear first. `force` skips that — for the test fixture's cleanup, never the UI.
-        Returns whether the switch happened."""
-        target = "codex" if target == "codex" else "claude"
+    def _finish_turn_history(self):
+        """Record the completed assistant reply once per turn for future context transfers."""
+        if getattr(self, "_turn_history_added", False):
+            return
+        raw = (getattr(self, "_turn_raw", "") or "").strip()
+        if not raw:
+            return
+        self._turn_history_added = True
+        self._chat_history.append({
+            "role": "assistant",
+            "provider": self.provider,
+            "text": raw,
+        })
+
+    def switch_provider(self, target, force=False, mode=None):
+        """Swap the active provider and re-skin the window in place, no relaunch.
+
+        - Empty conversation: switches immediately with no extra prompt.
+        - Active conversation (messages, resumed session, queued items, or streaming reply):
+          when `mode` is None and `force` is False, opens the in-overlay choice card so the
+          user can pick **Transfer context**, **Start fresh chat**, or **Cancel**.
+        - `mode="transfer"`: preserves the visible transcript and canonical turn history,
+          starts a fresh session on `target`, and prepends a compact transcript of prior
+          turns on the first prompt sent to `target` (then continues natively).
+        - `mode="fresh"` (or `force=True`): clears the chat and starts fresh on `target`.
+        Returns True iff the switch actually ran."""
+        if target not in _PROVIDER_IDS:
+            return False
         if target == self.provider or self._switching:
             return False
         if not force and getattr(self, "_cli_op", None):
@@ -1269,13 +1414,19 @@ class Overlay:
             self._paint_provider_switch()
             self._explain_missing_cli(target)
             return False
-        if not force and self._switch_locked():
-            self._explain_switch_lock(target)
+        if not force and mode is None and self._switch_locked():
+            self._show_switch_prompt(target, streaming=bool(self.busy or self._compacting))
             return False
+        self._dismiss_switch_prompt()
+        self._close_settings_panel()
+        transfer = (mode == "transfer")
         self._switching = True
         try:
             if getattr(self, "_rename_entry", None) is not None:
                 self._commit_rename()
+            if transfer and (self.busy or self._compacting):
+                self._commit_partial_turn_to_history()
+            old_provider = self.provider
             old = self.worker
             with self._sink_lock:
                 self._worker_gen += 1          # from here on the old worker talks to no one
@@ -1286,23 +1437,28 @@ class Overlay:
                     pass
             self._purge_worker_events()
             name = dict(PROVIDERS)[target]
-            self._wipe_conversation(note=f"⇄ Switched to {name}")
+            if transfer:
+                self._prepare_transfer_conversation(old_provider, name)
+            else:
+                self._wipe_conversation(note=f"⇄ Switched to {name}")
             self._discard_pending = False
-            told = self.__dict__.setdefault("_ring_told", set())   # the ring note is said
-            if self._ring_explained:                               # once per agent, not once
-                told.add(self.provider)                            # per flip of the switch
+            told = self.__dict__.setdefault("_ring_told", set())
+            if self._ring_explained:
+                told.add(self.provider)
             self.provider = target
             self.effort = _startup_effort(target)
             self._model = None
-            self._chosen_model = _startup_model(target)   # each agent remembers its own pick
+            self._chosen_model = _startup_model(target)
             self._pending_model = None
             self._quota = self._quota_polled = self._quota_said = None
             self._ring_explained = target in told
             self._codex_models = []
             self._codex_sandbox = None
-            self._sessions_loading = False              # the old agent's answer is dropped
-            self._auth_dead = self._auth_told = False   # a dead Claude login says nothing
-            self._auth_checked = 0.0                    # about Codex, and vice versa
+            self._agy_models = []
+            self._agy_pools = {}
+            self._sessions_loading = False
+            self._auth_dead = self._auth_told = False
+            self._auth_checked = 0.0
             try:
                 self._usage_poll.stop()
             except Exception:
@@ -1316,8 +1472,11 @@ class Overlay:
             self.worker.start()
             self._apply_remembered_model()
             self._set_busy(False)
-            self._intro()
-            self._maybe_offer_resume()
+            if not transfer:
+                self._intro()
+                self._maybe_offer_resume()
+            elif self._queue:
+                self._queue_kick()
             self._refresh_statusline()
             self.statusline.configure(text="connecting…")
             self.root.after(1500, self._check_cli_update)
@@ -1325,15 +1484,69 @@ class Overlay:
         finally:
             self._switching = False
 
+    def _prepare_transfer_conversation(self, old_provider, target_name):
+        """Keep visible chat + turn history + queued messages across a provider switch."""
+        self._md_finalize()
+        self._md_reset()
+        self._turn_raw = ""
+        self._turn_copy_added = False
+        self._turn_history_added = False
+        self._handoff_in_flight = None
+        self._claude_header = False
+        self._thinking_active = False
+        self._ctx_pct = None
+        self._ctx_tokens = None
+        self._ctx_hist.clear()
+        self._ctx_warned = 0.0
+        self._ctx_sample_due = False
+        self._last_sent = None
+        self._cancel_retry()
+        for rid in list(self._approval_cards):
+            self._retire_approval(rid, "— switched provider")
+        self._session_id = None
+        self._resume_btn = None
+        self._forget_sent_shots()
+        if self._compacting:
+            self._compacting = False
+            if self._compact_anim_after is not None:
+                try:
+                    self.root.after_cancel(self._compact_anim_after)
+                except Exception:
+                    pass
+                self._compact_anim_after = None
+            self._compact_line = False
+        n_turns = len(self._chat_history)
+        if n_turns:
+            self._handoff_pending = True
+            self._handoff_from = old_provider
+            self._has_turns = True
+            self.add_sys(
+                f"⇄ Switched to {target_name} — context transferred "
+                f"({n_turns} message{'s' if n_turns != 1 else ''}; included on your next prompt)."
+            )
+        else:
+            self._handoff_pending = False
+            self._handoff_from = None
+            self.add_sys(
+                f"⇄ Switched to {target_name} — no local transcript messages to transfer "
+                "from the previous session."
+            )
+
     @staticmethod
     def _cli_name(provider):
-        return "Codex CLI (`codex`)" if provider == "codex" else "Claude Code CLI (`claude`)"
+        if provider == "codex":
+            return "Codex CLI (`codex`)"
+        if provider == "agy":
+            return "AntiGravity CLI (`agy`)"
+        return "Claude Code CLI (`claude`)"
 
     def _cli_available(self, provider):
         """Is this agent's CLI installed — found the way its worker will look for it."""
         try:
             if provider == "codex":
                 return bool(codexworker.codex_command())
+            if provider == "agy":
+                return bool(agyworker.agy_command())
             import shutil
             extra = [os.path.join(os.environ[v], *sub) for v, sub in
                      (("USERPROFILE", (".local", "bin")), ("APPDATA", ("npm",)))
@@ -1362,6 +1575,9 @@ class Overlay:
         if target == "codex":
             how = ("install it with  npm install -g @openai/codex  (needs Node.js 18+), then "
                    "codex login  in a terminal — or re-run setup.cmd, which does both")
+        elif target == "agy":
+            how = ("install it via WinGet (winget install Google.AntigravityCLI) or the "
+                   "AntiGravity CLI installer, then run  agy login  in a terminal")
         else:
             how = ("install it with  irm https://claude.ai/install.ps1 | iex  in PowerShell, "
                    "then  claude auth login  — or re-run setup.cmd, which does both")
@@ -1557,18 +1773,165 @@ class Overlay:
         return None
 
     def _explain_switch_lock(self, target):
-        now = time.monotonic()
-        if now - self._lock_told < 4.0:      # a double-click shouldn't print the note twice
-            return
-        self._lock_told = now
-        name = dict(PROVIDERS)[target]
-        if self._switch_locked() == "busy":
-            self.add_sys(f"⇄ Switching to {name} only works on an empty conversation — let "
-                         "this reply finish (or Stop it), then Clear, then switch.")
+        """Show the in-overlay choice card when switching mid-chat."""
+        self._show_switch_prompt(target, streaming=bool(self.busy or self._compacting))
+
+    def _widget_inside(self, widget, container):
+        w = widget
+        while w is not None:
+            if w is container:
+                return True
+            try:
+                w = getattr(w, "master", None)
+            except Exception:
+                return False
+        return False
+
+    def _on_outside_click(self, e):
+        w = getattr(e, "widget", None)
+        sp = getattr(self, "_settings_panel", None)
+        if sp is not None and not self._widget_inside(w, sp) and not self._widget_inside(w, getattr(self, "gear", None)):
+            if w not in getattr(self, "mode_lbls", {}).values():
+                self._close_settings_panel()
+        swp = getattr(self, "_switch_panel", None)
+        if swp is not None and not self._widget_inside(w, swp) and not self._widget_inside(w, getattr(self, "provider_switch", None)):
+            self._dismiss_switch_prompt()
+
+    def _show_switch_prompt(self, target, streaming=False):
+        """In-overlay floating card for mid-chat provider switching.
+
+        Keeps the active chat visible behind the card (no opaque curtain), built strictly
+        with Tk Frame/Label widgets inside `self.root` so capture exclusion works."""
+        self._dismiss_switch_prompt()
+        self._close_settings_panel()
+        cur_name = self._provider_name()
+        tgt_name = dict(PROVIDERS).get(target, target)
+        n_turns = len(self._chat_history)
+
+        try:
+            win_w = self.root.winfo_width()
+        except Exception:
+            win_w = self.px(UI_WIN_DEFAULT[0])
+        win_w = win_w if win_w > 1 else self.px(UI_WIN_DEFAULT[0])
+        card_w = max(self.px(268), min(self.px(368), win_w - self.px(2 * UI_SPACE_LG)))
+
+        edge_col = _mix(T["border"], T["text"], 0.18)
+        card = tk.Frame(self.root, bg=T["field"], highlightthickness=1,
+                        highlightbackground=edge_col,
+                        padx=self.px(UI_SPACE_LG), pady=self.px(UI_SPACE_LG))
+        shadow = tk.Frame(self.root, bg=_mix(T["bg"], T["text"], 0.14))
+        card.place(relx=0.5, rely=0.5, anchor="center", width=card_w)
+        card.update_idletasks()
+        shadow.place(relx=0.5, rely=0.5, anchor="center",
+                     x=self.px(2), y=self.px(3), width=card_w, height=max(self.px(180), card.winfo_reqheight()))
+        shadow.lift()
+        card.lift()
+
+        card_bg = T["field"]
+        head = tk.Label(
+            card, text=f"Switch to {tgt_name}?", bg=card_bg, fg=T["text"],
+            font=self.f_h3, anchor="w", justify="left",
+        )
+        head.pack(fill="x")
+
+        if streaming:
+            body_text = (
+                f"A reply from {cur_name} is currently streaming. Switching will stop it first. "
+                f"How would you like to continue with {tgt_name}?"
+            )
+        elif n_turns > 0:
+            body_text = (
+                f"You have {n_turns} message{'s' if n_turns != 1 else ''} in this chat with "
+                f"{cur_name}. Keep the conversation going or start fresh?"
+            )
         else:
-            self.add_sys(f"⇄ This conversation stays with {self._provider_name()}. To switch to "
-                         f"{name}, click Clear first — switching starts a new, empty "
-                         "conversation.")
+            body_text = (
+                f"This chat has an active {cur_name} session. Start fresh in {tgt_name}, "
+                "or keep the view open and switch?"
+            )
+        body = tk.Label(
+            card, text=body_text, bg=card_bg, fg=T["muted"],
+            font=self.f_small, anchor="w", justify="left",
+            wraplength=max(self.px(220), card_w - self.px(2 * UI_SPACE_LG + 8)),
+        )
+        body.pack(fill="x", pady=(self.px(UI_SPACE_SM), self.px(UI_SPACE_MD)))
+
+        transfer_label = "Stop & transfer context" if streaming else "Transfer context"
+        fresh_label = "Stop & start fresh" if streaming else "Start fresh chat"
+
+        btns = tk.Frame(card, bg=card_bg)
+        btns.pack(fill="x")
+
+        def _mk_btn(parent, text, bg, fg, hover_bg, border, cmd, pady_top=0):
+            b = tk.Label(
+                parent, text=text, bg=bg, fg=fg, font=self.f_chip, cursor="hand2",
+                padx=self.px(UI_SPACE_MD), pady=self.px(UI_SPACE_SM), anchor="center",
+                highlightthickness=1, highlightbackground=border,
+            )
+            b.pack(fill="x", pady=(pady_top, 0))
+            b.bind("<Enter>", lambda e: b.configure(bg=hover_bg))
+            b.bind("<Leave>", lambda e: b.configure(bg=bg))
+            b.bind("<Button-1>", lambda e: cmd())
+            return b
+
+        b_transfer = _mk_btn(
+            btns, transfer_label, T["accent"], T["on_accent"], T["accent_hi"], T["accent"],
+            lambda: self.switch_provider(target, mode="transfer"),
+        )
+        b_fresh = _mk_btn(
+            btns, fresh_label, T["tool_bg"], T["text"], T["hover"], T["border"],
+            lambda: self.switch_provider(target, mode="fresh"),
+            pady_top=self.px(UI_SPACE_SM),
+        )
+        b_cancel = _mk_btn(
+            btns, "Cancel", card_bg, T["muted"], T["tool_bg"], card_bg,
+            self._dismiss_switch_prompt,
+            pady_top=self.px(UI_SPACE_XS),
+        )
+
+        # Sync shadow height now that all children are packed.
+        card.update_idletasks()
+        shadow.place_configure(height=card.winfo_reqheight())
+        shadow.lift()
+        card.lift()
+
+        try:
+            prev_esc = self.root.bind("<Escape>")
+        except Exception:
+            prev_esc = None
+        self.root.bind("<Escape>", lambda e: (self._dismiss_switch_prompt(), "break")[1])
+        card._prev_esc = prev_esc
+        card._shadow = shadow
+        card._target = target
+        card._streaming = streaming
+        card._buttons = {
+            "transfer": b_transfer,
+            "fresh": b_fresh,
+            "cancel": b_cancel,
+        }
+        card._card = card
+        self._switch_panel = card
+
+    def _dismiss_switch_prompt(self):
+        panel = getattr(self, "_switch_panel", None)
+        if panel is None:
+            return
+        self._switch_panel = None
+        prev_esc = getattr(panel, "_prev_esc", None)
+        shadow = getattr(panel, "_shadow", None)
+        try:
+            if prev_esc:
+                self.root.bind("<Escape>", prev_esc)
+            else:
+                self.root.unbind("<Escape>")
+        except Exception:
+            pass
+        for wg in (shadow, panel):
+            if wg is not None:
+                try:
+                    wg.destroy()
+                except Exception:
+                    pass
     def _purge_worker_events(self):
         """Drop every worker event already sitting in ui_q (see _WORKER_EVENTS); keep the
         rest, in order."""
@@ -1592,8 +1955,8 @@ class Overlay:
         T.update(self._palette_for(self.provider))
         self._recolor(old, T)
         try:
-            self.f_title.configure(family=(self.codex_title_fam if self.provider == "codex"
-                                           else self.serif))
+            self.f_title.configure(family=(self.serif if self.provider == "claude"
+                                           else self.codex_title_fam))
         except Exception:
             pass
         self._send_imgs.clear()            # cached per state, painted in the old accent
@@ -1673,9 +2036,9 @@ class Overlay:
         return n
 
     def _build_provider_switch(self, bar):
-        """A two-segment pill — Claude | Codex — with the live agent's segment raised."""
+        """A three-segment pill — Claude | Codex | AntiGravity (AGY when narrow)."""
         c = tk.Canvas(bar, bg=T["bg"], highlightthickness=0, cursor="hand2", takefocus=0)
-        c.pack(side="right", padx=(0, self.px(6)))
+        c.pack(side="right", padx=(0, self.px(UI_SPACE_SM)))
         self.provider_switch = c
         self._switch_hover = None
         self._switch_spans = []
@@ -1684,29 +2047,49 @@ class Overlay:
         c.bind("<Leave>", lambda e: self._provider_switch_motion(None))
         self._paint_provider_switch()
 
+    def _layout_width(self, widget):
+        """Laid-out pixel width of `widget`, or 0 while unmapped (Tk reports 1px)."""
+        if widget is None:
+            return 0
+        try:
+            w = widget.winfo_width()
+        except Exception:
+            return 0
+        return w if w > 1 else 0
+
+    def _switch_display_labels(self):
+        """Use full labels when the titlebar has room; compact 'AGY' on narrow overlays."""
+        avail = self._layout_width(getattr(self, "titlebar", None))
+        compact = (1 < avail < self.px(480))
+        return [(k, _PROVIDER_SHORT[k] if compact else lbl) for k, lbl in PROVIDERS]
+
     def _paint_provider_switch(self):
         c = getattr(self, "provider_switch", None)
         if c is None:
             return
-        f, pad, inset, h = self.f_switch, self.px(9), self.px(2), self.px(24)
-        widths = [f.measure(lbl) + 2 * pad for _, lbl in PROVIDERS]
+        avail = self._layout_width(getattr(self, "titlebar", None))
+        tight = (1 < avail < self.px(405))
+        items = self._switch_display_labels()
+        f, pad, inset, h = self.f_switch, self.px(6 if tight else UI_SPACE_SM), self.px(2), self.px(UI_SWITCH_H)
+        widths = [f.measure(lbl) + 2 * pad for _, lbl in items]
         width = sum(widths) + 2 * inset
-        locked = self._switch_locked() is not None
         cli_ok = getattr(self, "_cli_ok", {})
-        dead = {k for k, _ in PROVIDERS if k != self.provider and not cli_ok.get(k, True)}
+        dead = {k for k, _ in items if k != self.provider and not cli_ok.get(k, True)}
+        all_other_dead = (len(dead) == len(items) - 1)
         c.configure(width=width, height=h, bg=T["bg"],
-                    cursor=("arrow" if locked or dead else "hand2"))
+                    cursor=("arrow" if all_other_dead else "hand2"))
         c.delete("all")
         round_rect(c, 0, 0, width - 1, h - 1, h / 2, fill=T["tool_bg"], outline=T["border"])
         x, spans = inset, []
-        for (key, lbl), w in zip(PROVIDERS, widths):
+        for (key, lbl), w in zip(items, widths):
             live = key == self.provider
             if live:
                 round_rect(c, x, inset, x + w, h - inset - 1, (h - 2 * inset) / 2,
                            fill=T["field"], outline=T["border"])
-            fg = (T["accent"] if live else _mix(T["faint"], T["tool_bg"], 0.5)
-                  if locked or key in dead
-                  else T["muted"] if self._switch_hover == key else T["faint"])
+            fg = (T["accent"] if live
+                  else _mix(T["faint"], T["tool_bg"], 0.5) if key in dead
+                  else T["text"] if self._switch_hover == key
+                  else T["muted"])
             c.create_text(x + w / 2, h / 2, text=lbl, font=f, fill=fg, tags=("seg_" + key,))
             if key in dead:                  # not installed: struck through, like a disabled tab
                 tw = f.measure(lbl)
@@ -1939,6 +2322,8 @@ class Overlay:
         every launch rather than once a day, and a behind CLI that npm installed is updated
         on its own (_auto_update_cli); one npm didn't install gets the notice as before."""
         cli = self.provider
+        if cli not in ("claude", "codex"):
+            return                       # AntiGravity updates via `agy update` / WinGet, not npm
         checked = self.__dict__.setdefault("_cli_update_checked", set())
         if not CLI_UPDATE_CHECK or cli in checked:
             return                       # once per agent per session (the switch re-calls this)
@@ -2228,14 +2613,14 @@ class Overlay:
         self._raise_to_front(focus=False)
 
     def _build_titlebar(self):
-        bar = tk.Frame(self.root, bg=T["bg"], height=self.px(44))
+        bar = tk.Frame(self.root, bg=T["bg"], height=self.px(UI_TITLEBAR_H))
         bar.pack(fill="x", side="top")
         self.titlebar = bar
         bar.pack_propagate(False)
         self._bind_drag(bar)
         sz = self.px(_MARK_PX)
         mark = tk.Canvas(bar, width=sz, height=sz, bg=T["bg"], highlightthickness=0)
-        mark.pack(side="left", padx=(self.px(10), self.px(7)))
+        mark.pack(side="left", padx=(self.px(UI_SPACE_MD), self.px(UI_SPACE_SM)))
         # The whole mark — allowance arcs AND the ✻ — is one supersampled image rather than
         # Tk canvas primitives, so every curve is antialiased. See _paint_quota_ring.
         self._mark, self._mark_sz = mark, sz
@@ -2282,8 +2667,35 @@ class Overlay:
         self._paint_pin()
         self._show_pin()
         self._build_provider_switch(bar)
-        bar.bind("<Configure>", lambda e: self._update_title_hint(), add="+")
+        self._last_switch_compact = None
+        bar.bind("<Configure>", self._on_titlebar_configure, add="+")
         self._update_title_hint()
+
+    def _on_titlebar_configure(self, _e=None):
+        avail = self._layout_width(getattr(self, "titlebar", None))
+        key = (1 < avail < self.px(480), 1 < avail < self.px(405))
+        if key != getattr(self, "_last_switch_compact", None):
+            self._last_switch_compact = key
+            self._sync_title_lbl_visibility(avail)
+            self._paint_provider_switch()
+        self._update_title_hint()
+
+    def _sync_title_lbl_visibility(self, avail):
+        lbl = getattr(self, "title_lbl", None)
+        mark = getattr(self, "_mark", None)
+        if lbl is None:
+            return
+        tight = (1 < avail < self.px(405))
+        try:
+            if tight and lbl.winfo_ismapped():
+                lbl.pack_forget()
+            elif not tight and not lbl.winfo_ismapped():
+                if mark is not None:
+                    lbl.pack(side="left", after=mark)
+                else:
+                    lbl.pack(side="left")
+        except Exception:
+            pass
 
     def _title_hint_fits(self):
         bar, hint = getattr(self, "titlebar", None), self.title_hint
@@ -2336,9 +2748,15 @@ class Overlay:
         ent.icursor("end")
         # Overlay it on the titlebar (place, so the pack layout is untouched), spanning from the
         # title text to just before the —/✕ buttons.
-        x = max(self.px(40), lbl.winfo_x())
-        w = max(self.px(140), self.titlebar.winfo_width() - x - self.px(78))
-        ent.place(x=x, y=self.px(8), width=w, height=self.px(28))
+        x = max(self.px(44), lbl.winfo_x())
+        right_edge = self.titlebar.winfo_width() - self.px(UI_SPACE_MD)
+        sw = getattr(self, "provider_switch", None)
+        if sw is not None and sw.winfo_ismapped() and sw.winfo_x() > x:
+            right_edge = sw.winfo_x() - self.px(UI_SPACE_SM)
+        elif self.min_btn is not None and self.min_btn.winfo_ismapped():
+            right_edge = self.min_btn.winfo_x() - self.px(UI_SPACE_SM)
+        w = max(self.px(100), right_edge - x)
+        ent.place(x=x, y=self.px((UI_TITLEBAR_H - 28) // 2), width=w, height=self.px(28))
         ent.focus_set()
         ent.bind("<Return>", lambda ev: self._commit_rename())
         ent.bind("<KP_Enter>", lambda ev: self._commit_rename())
@@ -2418,14 +2836,14 @@ class Overlay:
         self.scrollbar.bind("<Enter>", lambda e: (setattr(self, "_sb_hover", True), self._sb_redraw()))
         self.scrollbar.bind("<Leave>", lambda e: (setattr(self, "_sb_hover", False), self._sb_redraw()))
         self.chat = tk.Text(
-            wrap, bg=T["bg"], fg=T["text"], bd=0, padx=self.px(18), pady=self.px(12),
+            wrap, bg=T["bg"], fg=T["text"], bd=0, padx=self.px(UI_SPACE_LG), pady=self.px(UI_SPACE_MD),
             wrap="word", font=self.f_body, highlightthickness=0, cursor="xterm",
             width=1, height=1, selectbackground=T["sel"], selectforeground=T["text"],
             # Tk defaults this to "", which stops drawing the highlight the moment the widget
             # loses focus — so selecting a reply and then clicking the input box makes the
             # selection look like it never happened, even though it is still there.
             inactiveselectbackground=T["sel"],
-            spacing1=self.px(2), spacing3=self.px(3),
+            spacing1=self.px(2), spacing3=self.px(UI_SPACE_XS),
         )
         self.chat.pack(side="left", fill="both", expand=True)
         self.chat.configure(yscrollcommand=self._sb_set)
@@ -2439,27 +2857,27 @@ class Overlay:
 
         m = self.f_body.measure("0") * 5
         self.chat.tag_configure("uh", foreground=T["muted"], font=self.f_chip,
-                                spacing1=self.px(12), lmargin1=m, lmargin2=m, justify="right")
+                                spacing1=self.px(UI_SPACE_MD), lmargin1=m, lmargin2=m, justify="right")
         self.chat.tag_configure("user", background=T["user_card"], foreground=T["text"],
                                 lmargin1=m, lmargin2=m, rmargin=self.px(2),
-                                spacing1=self.px(6), spacing3=self.px(8))
+                                spacing1=self.px(6), spacing3=self.px(UI_SPACE_SM))
         self.chat.tag_configure("ah", foreground=T["accent"], font=self.f_chip,
-                                spacing1=self.px(16), spacing3=self.px(2))
+                                spacing1=self.px(UI_SPACE_LG), spacing3=self.px(UI_SPACE_XS))
         self.chat.tag_configure("a", foreground=T["text"], spacing2=self.px(2))
         self.chat.tag_configure("tool", foreground=T["muted"], font=self.f_mono,
-                                background=T["tool_bg"], lmargin1=self.px(18), lmargin2=self.px(30),
-                                spacing1=self.px(4), spacing3=self.px(4), rmargin=self.px(14))
+                                background=T["tool_bg"], lmargin1=self.px(UI_SPACE_LG), lmargin2=self.px(28),
+                                spacing1=self.px(UI_SPACE_XS), spacing3=self.px(UI_SPACE_XS), rmargin=self.px(UI_SPACE_MD))
         self.chat.tag_configure("sys", foreground=T["faint"], font=self.f_small,
-                                spacing1=self.px(6), spacing3=self.px(4))
+                                spacing1=self.px(6), spacing3=self.px(UI_SPACE_XS))
         self.chat.tag_configure("err", foreground=T["err"], font=self.f_small,
-                                spacing1=self.px(6), spacing3=self.px(4))
+                                spacing1=self.px(6), spacing3=self.px(UI_SPACE_XS))
         # extended-thinking: a muted "✻ thinking" label + faint italic body, indented so it
         # reads as a side-channel before the answer (mirrors how the CLI streams thinking, so
         # the long pre-answer wait isn't a dead, frozen-looking screen).
         self.chat.tag_configure("think_label", foreground=T["faint"], font=self.f_chip,
-                                lmargin1=self.px(18), spacing1=self.px(8), spacing3=self.px(2))
+                                lmargin1=self.px(UI_SPACE_LG), spacing1=self.px(UI_SPACE_SM), spacing3=self.px(2))
         self.chat.tag_configure("think", foreground=T["faint"], font=self.f_think,
-                                lmargin1=self.px(18), lmargin2=self.px(18), rmargin=self.px(14),
+                                lmargin1=self.px(UI_SPACE_LG), lmargin2=self.px(UI_SPACE_LG), rmargin=self.px(UI_SPACE_MD),
                                 spacing2=self.px(1))
         # Markdown styling for the answer. These tags layer ON TOP of "a" (which owns the
         # answer's foreground colour + paragraph spacing) and are created AFTER it, so on the
@@ -2469,15 +2887,15 @@ class Overlay:
         self.chat.tag_configure("md_b", font=self.f_bold)
         self.chat.tag_configure("md_i", font=self.f_ital)
         self.chat.tag_configure("md_code", font=self.f_code, background=code_bg)
-        self.chat.tag_configure("md_h1", font=self.f_h1, spacing1=self.px(14), spacing3=self.px(5))
-        self.chat.tag_configure("md_h2", font=self.f_h2, spacing1=self.px(11), spacing3=self.px(4))
-        self.chat.tag_configure("md_h3", font=self.f_h3, spacing1=self.px(9), spacing3=self.px(3))
-        self.chat.tag_configure("md_bullet", lmargin1=self.px(20), lmargin2=self.px(36))
+        self.chat.tag_configure("md_h1", font=self.f_h1, spacing1=self.px(UI_SPACE_LG), spacing3=self.px(6))
+        self.chat.tag_configure("md_h2", font=self.f_h2, spacing1=self.px(UI_SPACE_MD), spacing3=self.px(UI_SPACE_XS))
+        self.chat.tag_configure("md_h3", font=self.f_h3, spacing1=self.px(UI_SPACE_SM), spacing3=self.px(UI_SPACE_XS))
+        self.chat.tag_configure("md_bullet", lmargin1=self.px(UI_SPACE_LG), lmargin2=self.px(32))
         self.chat.tag_configure("md_quote", font=self.f_ital, foreground=T["muted"],
-                                lmargin1=self.px(20), lmargin2=self.px(20))
+                                lmargin1=self.px(UI_SPACE_LG), lmargin2=self.px(UI_SPACE_LG))
         self.chat.tag_configure("md_codeblock", font=self.f_code, background=code_bg,
-                                lmargin1=self.px(20), lmargin2=self.px(20), rmargin=self.px(14),
-                                spacing1=self.px(1), spacing3=self.px(1))
+                                lmargin1=self.px(UI_SPACE_LG), lmargin2=self.px(UI_SPACE_LG), rmargin=self.px(UI_SPACE_LG),
+                                spacing1=self.px(2), spacing3=self.px(2))
         # Tk creates "sel" with the widget and orders tags by creation, so every tag above
         # outranks it. Any tag carrying a `background` (md_codeblock, md_code, tool, user)
         # therefore PAINTS OVER the selection highlight — dragging across a fenced code block
@@ -2634,22 +3052,17 @@ class Overlay:
 
     def _build_input(self):
         wrap = tk.Frame(self.root, bg=T["bg"])
-        wrap.pack(fill="x", side="bottom")
+        wrap.pack(fill="x", side="bottom", pady=(self.px(UI_SPACE_XS), 0))
         self.input_wrap = wrap
-        self.in_h = self.px(62)
+        self.in_h = self.px(UI_INPUT_H)
         # The line-up strip: queued messages render here, directly above the input box
         # (packed with before=self.canvas only while the queue is non-empty).
         self.queue_frame = tk.Frame(wrap, bg=T["bg"])
         self.canvas = tk.Canvas(wrap, bg=T["bg"], height=self.in_h, highlightthickness=0)
-        self.canvas.pack(fill="x", padx=self.px(12), pady=self.px(2))
-        # The attachment strip: what is queued to go with the NEXT message, one named row
-        # per file. Packed ONCE, here, and never packed or unpacked again — with no rows it
-        # asks Tk for 1px, which is invisible, and that 1px buys immunity from the failure
-        # mode that repacking above the input box has already caused once (see _build_chat,
-        # and the same reasoning on quota_lbl in _build_statusline). padx matches
-        # queue_frame's 24 so the two strips line up as one block above the box.
+        self.canvas.pack(fill="x", padx=self.px(UI_SPACE_MD), pady=self.px(2))
+        # The attachment strip: aligned with the composer's visual edge (12 + 4 = 16).
         self.attach_frame = tk.Frame(wrap, bg=T["bg"])
-        self.attach_frame.pack(fill="x", side="top", before=self.canvas, padx=self.px(24))
+        self.attach_frame.pack(fill="x", side="top", before=self.canvas, padx=self.px(UI_SPACE_LG))
         # Width changes move the truncation point of every queued row — re-clip on resize.
         wrap.bind("<Configure>", self._refresh_queue, add="+")
         wrap.bind("<Configure>", self._refresh_attach, add="+")
@@ -2668,60 +3081,41 @@ class Overlay:
             self.entry.bind("<Command-V>", self._on_paste)
         self.entry.bind("<FocusIn>", self._ph_out)
         self.entry.bind("<FocusOut>", self._ph_in)
+        self.entry.bind("<FocusIn>", lambda e: self._set_entry_focus(True), add="+")
+        self.entry.bind("<FocusOut>", lambda e: self._set_entry_focus(False), add="+")
         self.entry.bind("<FocusIn>", self._precapture_soon, add="+")
         self.entry.bind("<KeyRelease>", self._precapture_soon, add="+")
         self._ph_active = False
         self._ph_in()
         self.canvas.bind("<Configure>", self._layout_input)
 
+    def _set_entry_focus(self, focused):
+        self._entry_focused = bool(focused)
+        try:
+            self.canvas.itemconfigure(
+                "box", outline=(T["accent"] if self._entry_focused else T["border"])
+            )
+        except Exception:
+            pass
+
     def _build_statusbar(self):
         st = tk.Frame(self.root, bg=T["bg"])
-        st.pack(fill="x", side="bottom")
+        st.pack(fill="x", side="bottom", pady=(self.px(2), self.px(2)))
         self.status_frame = st
-        pad = self.px(4)
+        pad = self.px(UI_SPACE_XS)
         self.toggle_screen = tk.Label(st, bg=T["bg"], font=self.f_small, cursor="hand2")
-        self.toggle_screen.pack(side="left", padx=(self.px(16), self.px(2)), pady=pad)
+        self.toggle_screen.pack(side="left", padx=(self.px(UI_SPACE_LG), self.px(UI_SPACE_XS)), pady=pad)
         self.toggle_screen.bind("<Button-1>", lambda e: self.toggle_auto())
         self._paint_screen_toggle()
         self._chip(st, "Compact", self.compact_now)
         self._chip(st, "Clear", self.reset)
-        # The Window-only / Shareable / Read-only toggles used to sit inline here, which
-        # crowded the bar. They now live behind a single ⚙ settings menu (see _gear_menu).
-        # The gear turns the accent color while Read-only is ON, so that safety state stays
-        # visible at a glance without opening the menu.
-        self.gear = tk.Label(st, text=self.gear_glyph, bg=T["bg"], font=self.f_icon, cursor="hand2")
-        self.gear.pack(side="left", padx=(self.px(10), self.px(2)), pady=pad)
+        self.gear = tk.Label(st, text=self.gear_glyph, bg=T["bg"], font=self.f_icon, cursor="hand2",
+                             padx=self.px(UI_SPACE_XS))
+        self.gear.pack(side="left", padx=(self.px(UI_SPACE_SM), self.px(2)), pady=pad)
         self.gear.bind("<Button-1>", self._gear_menu)
         self.gear.bind("<Enter>", lambda e: self.gear.configure(fg=T["accent"]))
         self.gear.bind("<Leave>", lambda e: self._paint_gear())
         self._paint_gear()
-        # A bare 📎 used to sit here, with a text label beside it counting what was queued.
-        # Both are gone. The glyph said nothing about what it did — a paperclip next to a
-        # gear, in a row of words, reads as decoration — and 📎 is not in Segoe Fluent Icons
-        # anyway, so f_icon fell through to the colour emoji and it didn't even match the
-        # monochrome gear next to it. Attaching is now a NAMED row in the ⚙ menu
-        # (_gear_items), and what is queued gets a resident readout of its own above the
-        # input box (_refresh_attach), where the files can be read and dropped one at a time
-        # instead of being a single count that cleared everything on click.
-        #
-        # Mode chips sit after the ⚙, last on the left-packed run. They no longer need a
-        # `before=` anchor in _paint_modes: with the two attachment widgets gone the gear IS
-        # the end of that run, so a plain side="left" lands them in the same place.
-        # One chip per setting that is NOT at its quiet default, so the strip is empty on a
-        # stock overlay and anything visible means "this one is behaving differently" — the
-        # reason the old always-on inline toggles were removed was that they crowded the bar
-        # even when they had nothing to say. The ⚙ menu still spells all three out with
-        # checkmarks; clicking a chip opens it.
-        # The chips live in a container packed ONCE, right after the gear. They used to
-        # be packed straight onto the bar with `before=self.attach_lbl`, which is what
-        # gave them their slot; with that label deleted, a plain side="left" put them
-        # visually in the same place but LAST in the packing order — behind the
-        # right-packed grip. pack allocates from the cavity in packing order, so on a
-        # narrow bar that starves the CHIPS and keeps the resize grip, and a dropped chip
-        # reports its mode as OFF. Read-only is the safety state; it must not be the thing
-        # that vanishes. A container can't be given `before=self.grip` either, since the
-        # grip does not exist until after the first _paint_modes() call below — so it is
-        # packed here, in place, and never repacked again.
         self.mode_frame = tk.Frame(st, bg=T["bg"])
         self.mode_frame.pack(side="left", pady=pad)
         self.mode_lbls = {}
@@ -2729,13 +3123,11 @@ class Overlay:
             lbl = tk.Label(self.mode_frame, bg=T["bg"], font=self.f_small, cursor="hand2")
             lbl.bind("<Button-1>", self._gear_menu)
             self.mode_lbls[key] = lbl
-        # Resizing changes whether the spelled-out chips still fit, so re-decide on every
-        # layout pass. add="+" leaves any other <Configure> handler on the bar intact.
         st.bind("<Configure>", self._paint_modes, add="+")
         self._paint_modes()
         self.grip = tk.Label(st, text="◢", bg=T["bg"], fg=T["faint"], font=self.f_small,
                              cursor=_cursor("size_nw_se"))
-        self.grip.pack(side="right", padx=(0, self.px(8)), pady=pad)
+        self.grip.pack(side="right", padx=(0, self.px(UI_SPACE_SM)), pady=pad)
         self.grip.bind("<ButtonPress-1>", self._resize_start)
         self.grip.bind("<B1-Motion>", self._resize_move)
 
@@ -2743,38 +3135,29 @@ class Overlay:
         sl = tk.Frame(self.root, bg=T["bg"])
         sl.pack(fill="x", side="bottom")
         self.statusline_frame = sl
+        bot = self.px(UI_SPACE_SM)
+        gap = self.px(UI_SPACE_SM)
         self.statusline = tk.Label(sl, text="connecting…", bg=T["bg"], fg=T["faint"],
                                    font=self.f_small, anchor="w", cursor="hand2")
-        self.statusline.pack(side="left", padx=(self.px(16), 0), pady=(0, self.px(6)))
+        self.statusline.pack(side="left", padx=(self.px(UI_SPACE_LG), 0), pady=(0, bot))
         self.statusline.bind("<Button-1>", self._model_menu)
-        # Effort gets its own click target right after the model — together they read as
-        # "what is answering me, and how hard is it thinking". One click shows the level,
-        # one more changes it (same popup pattern as the model switcher).
         self.effort_lbl = tk.Label(sl, text="", bg=T["bg"], fg=T["faint"],
                                    font=self.f_small, anchor="w", cursor="hand2")
-        self.effort_lbl.pack(side="left", padx=(self.px(9), 0), pady=(0, self.px(6)))
+        self.effort_lbl.pack(side="left", padx=(gap, 0), pady=(0, bot))
         self.effort_lbl.bind("<Button-1>", self._effort_menu)
-        # The context gauge is its OWN label so it can go amber/red on its own: recolouring one
-        # line to warn about one number would have dragged the model name and version with it.
-        # It also keeps the model menu's click target on the model, where it belongs.
         self.ctx_lbl = tk.Label(sl, text="", bg=T["bg"], fg=T["faint"],
                                 font=self.f_small, anchor="w")
-        self.ctx_lbl.pack(side="left", padx=(self.px(9), 0), pady=(0, self.px(6)))
-        # The allowance gets the same treatment for the same reason, one slot along: it has its
-        # own warning tiers and must be able to go amber while context stays grey. With no
-        # reading its text is "", which leaves a zero-width label — the row gives up this
-        # segment's padding and nothing else, rather than reserving space for a number that
-        # may never arrive. Not pack_forget()'d: repacking mid-life is how the input bar got
-        # starved once already (see _build_chat), and 9px is not worth that risk.
+        self.ctx_lbl.pack(side="left", padx=(gap, 0), pady=(0, bot))
         self.quota_lbl = tk.Label(sl, text="", bg=T["bg"], fg=T["faint"],
                                   font=self.f_small, anchor="w")
-        self.quota_lbl.pack(side="left", padx=(self.px(9), 0), pady=(0, self.px(6)))
+        self.quota_lbl.pack(side="left", padx=(gap, 0), pady=(0, bot))
         self.ver_lbl = tk.Label(sl, text="", bg=T["bg"], fg=T["faint"],
                                 font=self.f_small, anchor="w")
-        self.ver_lbl.pack(side="left", padx=(self.px(9), self.px(6)), pady=(0, self.px(6)))
+        self.ver_lbl.pack(side="left", padx=(gap, self.px(UI_SPACE_XS)), pady=(0, bot))
         self.busy_lbl = tk.Label(sl, text="", bg=T["bg"], fg=T["accent"],
                                  font=self.f_small, anchor="e")
-        self.busy_lbl.pack(side="right", padx=(0, self.px(16)), pady=(0, self.px(6)))
+        self.busy_lbl.pack(side="right", padx=(0, self.px(UI_SPACE_LG)), pady=(0, bot))
+        sl.bind("<Configure>", lambda e: self._fit_statusline_text(), add="+")
 
     def _build_orb(self):
         s = self.px(ORB_SIZE)
@@ -3481,49 +3864,189 @@ class Overlay:
             ("      Past conversations…", self.show_sessions),
         ]
 
-    def _gear_menu(self, e):
-        # Same popup pattern as the model switcher (_model_menu): build fresh on each open
-        # so the checkmarks reflect current state, then tk_popup at the click point.
-        m = tk.Menu(self.root, tearoff=0, bg=T["field"], fg=T["text"],
-                    activebackground=T.get("menu_hi", T["accent"]),
-                    activeforeground=T.get("on_menu_hi", T["on_accent"]), bd=0)
-        for lbl, cmd in self._gear_items():
-            if cmd is None:          # GEAR_SEP — a divider, not a clickable row
-                m.add_separator()
-            elif isinstance(cmd, list):   # a submenu of (label, command) rows
-                sub = tk.Menu(m, tearoff=0, bg=T["field"], fg=T["text"],
-                              activebackground=T.get("menu_hi", T["accent"]),
-                              activeforeground=T.get("on_menu_hi", T["on_accent"]), bd=0)
-                for sl, sc in cmd:
-                    sub.add_command(label=sl, command=sc)
-                m.add_cascade(label=lbl, menu=sub)
-            else:
-                m.add_command(label=lbl, command=cmd)
+    def _gear_menu(self, e=None):
+        """Toggle the crisp floating in-overlay Settings popover (pure Tk Frame/Label
+        widgets; matches active provider theme and keeps the chat visible behind it)."""
+        if getattr(self, "_settings_panel", None) is not None:
+            self._close_settings_panel()
+            return
+        self._dismiss_switch_prompt()
+        card_bg = T["field"]
         try:
-            m.tk_popup(e.x_root, e.y_root)
-        finally:
-            m.grab_release()
+            win_w = self.root.winfo_width()
+            win_h = self.root.winfo_height()
+        except Exception:
+            win_w, win_h = self.px(UI_WIN_DEFAULT[0]), self.px(UI_WIN_DEFAULT[1])
+        win_w = win_w if win_w > 1 else self.px(UI_WIN_DEFAULT[0])
+        win_h = win_h if win_h > 1 else self.px(UI_WIN_DEFAULT[1])
+        panel_w = max(self.px(260), min(self.px(320), win_w - self.px(2 * UI_SPACE_LG)))
+        edge_col = _mix(T["border"], T["text"], 0.18)
+
+        panel = tk.Frame(self.root, bg=card_bg, highlightthickness=1,
+                         highlightbackground=edge_col)
+        shadow = tk.Frame(self.root, bg=_mix(T["bg"], T["text"], 0.14))
+        pad_m = self.px(UI_SPACE_MD)
+
+        # Header stays pinned above any scrollable body so title + ✕ never clip on short windows.
+        hdr = tk.Frame(panel, bg=card_bg, padx=pad_m, pady=pad_m)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text="Settings", bg=card_bg, fg=T["text"], font=self.f_chip, anchor="w").pack(side="left")
+        close_lbl = tk.Label(hdr, text="✕", bg=card_bg, fg=T["muted"], font=self.f_small,
+                             cursor="hand2", padx=self.px(UI_SPACE_XS))
+        close_lbl.pack(side="right")
+        close_lbl.bind("<Enter>", lambda ev: close_lbl.configure(fg=T["text"]))
+        close_lbl.bind("<Leave>", lambda ev: close_lbl.configure(fg=T["muted"]))
+        close_lbl.bind("<Button-1>", lambda ev: self._close_settings_panel())
+        tk.Frame(panel, bg=T["border"], height=1).pack(fill="x", padx=pad_m)
+
+        body_cv = tk.Canvas(panel, bg=card_bg, highlightthickness=0, bd=0)
+        body_cv.pack(fill="both", expand=True)
+        body = tk.Frame(body_cv, bg=card_bg, padx=pad_m, pady=self.px(UI_SPACE_SM))
+        body_win = body_cv.create_window(0, 0, window=body, anchor="nw")
+
+        def _add_row(lbl, cmd):
+            clean = lbl.strip()
+            checked = clean.startswith("✓")
+            name = clean.lstrip("✓").strip()
+            row = tk.Frame(body, bg=card_bg, cursor="hand2")
+            row.pack(fill="x", pady=self.px(1))
+            mark = tk.Label(row, text=("✓" if checked else ""), bg=card_bg,
+                            fg=T["accent"], font=self.f_small, width=2, anchor="center",
+                            cursor="hand2")
+            mark.pack(side="left", pady=self.px(UI_SPACE_XS))
+            txt = tk.Label(row, text=name, bg=card_bg, fg=T["text"], font=self.f_small,
+                           anchor="w", cursor="hand2")
+            txt.pack(side="left", fill="x", expand=True, pady=self.px(UI_SPACE_XS))
+            def _hov(on):
+                c = T["hover"] if on else card_bg
+                row.configure(bg=c); mark.configure(bg=c); txt.configure(bg=c)
+            def _clk(_ev=None):
+                self._close_settings_panel()
+                cmd()
+            for wg in (row, mark, txt):
+                wg.bind("<Enter>", lambda ev: _hov(True))
+                wg.bind("<Leave>", lambda ev: _hov(False))
+                wg.bind("<Button-1>", _clk)
+
+        for lbl, cmd in self._gear_items():
+            if cmd is None:
+                tk.Frame(body, bg=T["border"], height=1).pack(fill="x", pady=self.px(UI_SPACE_SM))
+            elif isinstance(cmd, list):
+                sec = tk.Frame(body, bg=card_bg)
+                sec.pack(fill="x", pady=(self.px(UI_SPACE_XS), self.px(2)))
+                tk.Label(sec, text=lbl.strip(), bg=card_bg, fg=T["muted"],
+                         font=self.f_chip, anchor="w").pack(fill="x", pady=(0, self.px(UI_SPACE_XS)))
+                grid = tk.Frame(sec, bg=card_bg)
+                grid.pack(fill="x")
+                cols = 4
+                for ci in range(cols):
+                    grid.grid_columnconfigure(ci, weight=1, uniform="autohide")
+                for idx, (sl, sc) in enumerate(cmd):
+                    active = sl.strip().startswith("✓")
+                    short_lbl = sl.strip().lstrip("✓").strip()
+                    pill = tk.Label(
+                        grid, text=short_lbl,
+                        bg=(T["accent"] if active else T["tool_bg"]),
+                        fg=(T["on_accent"] if active else T["muted"]),
+                        font=self.f_chip, cursor="hand2", anchor="center",
+                        padx=self.px(UI_SPACE_XS), pady=self.px(4),
+                    )
+                    r, c_idx = divmod(idx, cols)
+                    pad_r = self.px(UI_SPACE_XS) if c_idx < cols - 1 else 0
+                    pill.grid(row=r, column=c_idx, sticky="ew",
+                              padx=(0, pad_r), pady=(0, self.px(UI_SPACE_XS)))
+                    def _pick(_ev=None, fn=sc):
+                        self._close_settings_panel()
+                        fn()
+                    pill.bind("<Button-1>", _pick)
+                    if not active:
+                        pill.bind("<Enter>", lambda ev, p=pill: p.configure(bg=T["hover"], fg=T["text"]))
+                        pill.bind("<Leave>", lambda ev, p=pill: p.configure(bg=T["tool_bg"], fg=T["muted"]))
+            else:
+                _add_row(lbl, cmd)
+
+        inner_w = max(self.px(200), panel_w - 2)
+        body_cv.itemconfigure(body_win, width=inner_w)
+        hdr.update_idletasks()
+        body.update_idletasks()
+        hdr_h = hdr.winfo_reqheight() + 1
+        body_req_h = body.winfo_reqheight()
+        req_h = hdr_h + body_req_h + 2
+        top_y = self.px(UI_TITLEBAR_H + UI_SPACE_XS)
+        anchor_y = max(top_y + self.px(120), win_h - self.px(UI_INPUT_H + 58))
+        if req_h <= anchor_y - top_y:
+            panel_h = req_h
+            place_y = anchor_y - panel_h
+        else:
+            panel_h = max(self.px(120), min(req_h, win_h - top_y - self.px(UI_SPACE_SM)))
+            place_y = max(top_y, min(anchor_y - panel_h, win_h - panel_h - self.px(UI_SPACE_SM)))
+        body_h = max(1, panel_h - hdr_h - 2)
+        body_cv.configure(width=inner_w, height=body_h, scrollregion=(0, 0, inner_w, body_req_h))
+        if body_req_h > body_h:
+            def _wheel(ev):
+                step = -1 if getattr(ev, "delta", 0) > 0 else 1
+                body_cv.yview_scroll(step, "units")
+                return "break"
+            for wg in (panel, body_cv, body) + tuple(body.winfo_children()):
+                wg.bind("<MouseWheel>", _wheel, add="+")
+        panel.place(x=self.px(UI_SPACE_LG), y=place_y, anchor="nw", width=panel_w, height=panel_h)
+        shadow.place(x=self.px(UI_SPACE_LG + 2), y=place_y + self.px(2),
+                     anchor="nw", width=panel_w, height=panel_h)
+        shadow.lift()
+        panel.lift()
+
+        try:
+            prev_esc = self.root.bind("<Escape>")
+        except Exception:
+            prev_esc = None
+        self.root.bind("<Escape>", lambda ev: (self._close_settings_panel(), "break")[1])
+        panel._prev_esc = prev_esc
+        panel._shadow = shadow
+        panel._panel = panel
+        self._settings_panel = panel
+
+    def _close_settings_panel(self):
+        panel = getattr(self, "_settings_panel", None)
+        if panel is None:
+            return
+        self._settings_panel = None
+        prev_esc = getattr(panel, "_prev_esc", None)
+        shadow = getattr(panel, "_shadow", None)
+        try:
+            if prev_esc:
+                self.root.bind("<Escape>", prev_esc)
+            else:
+                self.root.unbind("<Escape>")
+        except Exception:
+            pass
+        for wg in (shadow, panel):
+            if wg is not None:
+                try:
+                    wg.destroy()
+                except Exception:
+                    pass
 
     # ── rounded input layout ──
     def _layout_input(self, e=None):
         c = self.canvas
         w = c.winfo_width()
-        if w < self.px(110):     # below this there isn't room for entry + send button; a tiny
-            return               # transient width (construction/DPI/pack) would size them negative
-        h, pad = self.in_h, self.px(5)
+        if w < self.px(110):
+            return
+        h, pad = self.in_h, self.px(UI_SPACE_XS)
         c.delete("box")
-        round_rect(c, pad, pad, w - pad, h - pad, self.px(15), fill=T["field"],
-                   outline=T["border"], width=1, tags="box")
+        outline = T["accent"] if getattr(self, "_entry_focused", False) else T["border"]
+        round_rect(c, pad, pad, w - pad, h - pad, self.px(UI_RAD_INPUT), fill=T["field"],
+                   outline=outline, width=1, tags="box")
         c.tag_lower("box")
-        rad = self.px(15)
-        bx, by = w - pad - self.px(38), h / 2
-        ex1, ey1 = pad + self.px(14), pad + self.px(8)
+        rad = self.px(UI_SEND_R)
+        bx, by = w - pad - rad - self.px(UI_SPACE_SM + 2), h / 2
+        ex1 = pad + self.px(UI_SPACE_MD)
+        eh = max(self.px(20), h - 2 * pad - self.px(UI_SPACE_MD))
+        ey1 = (h - eh) / 2
         c.coords(self.entry_win, ex1, ey1)
-        c.itemconfigure(self.entry_win, width=max(self.px(40), bx - rad - self.px(8) - ex1),
-                        height=max(self.px(20), h - 2 * pad - self.px(14)))
+        c.itemconfigure(self.entry_win, width=max(self.px(40), bx - rad - self.px(UI_SPACE_SM) - ex1),
+                        height=eh)
         c.delete("send")
-        # Pillow-rendered (supersampled, anti-aliased) button — Tk's create_oval is aliased
-        # and looked low-res. Centred PhotoImage; state (idle/hover/busy) swaps the cached image.
         self._send_d = 2 * rad
         self._send_item = c.create_image(bx, by, image=self._send_img(self._send_d, self._send_state()),
                                          tags=("send",))
@@ -4029,11 +4552,11 @@ class Overlay:
 
     def _resize_move(self, e):
         x0, y0, w0, h0 = self._resize
-        self.root.geometry(f"{max(self.px(330), w0 + e.x_root - x0)}x{max(self.px(300), h0 + e.y_root - y0)}")
+        self.root.geometry(f"{max(self.px(UI_WIN_MIN[0]), w0 + e.x_root - x0)}x{max(self.px(UI_WIN_MIN[1]), h0 + e.y_root - y0)}")
 
     # ── edge / corner resize (no native frame, so we draw our own grips) ──
     def _build_edges(self):
-        B, C = self.px(6), self.px(15)        # edge thickness / corner box
+        B, C = self.px(UI_EDGE_PX), self.px(UI_CORNER_PX)
         edges = [
             (dict(x=0, y=0, relwidth=1, height=B), "n", "size_ns"),
             (dict(x=0, rely=1.0, y=-B, relwidth=1, height=B), "s", "size_ns"),
@@ -4071,7 +4594,7 @@ class Overlay:
         if not ers:
             return
         dirs, mx, my, x, y, w, h = ers
-        minw, minh = self.px(330), self.px(300)
+        minw, minh = self.px(UI_WIN_MIN[0]), self.px(UI_WIN_MIN[1])
         dx, dy = e.x_root - mx, e.y_root - my
         nx, ny, nw, nh = x, y, w, h
         if "e" in dirs:
@@ -4380,11 +4903,12 @@ class Overlay:
         self._prune_chat()
 
     def add_user(self, text):
-        self._has_turns = True           # this conversation now belongs to its agent
+        self._has_turns = True           # active conversation → switching offers choice
         self._paint_provider_switch()
         self._md_finalize()              # commit the previous turn's last line before a new bubble
         self._turn_raw = ""              # a new turn starts → fresh assistant-answer buffer
         self._turn_copy_added = False
+        self._turn_history_added = False
         self._set_task_badge(False)      # a new task → clear any stale "done" badge on the orb
         self._follow = True              # you just sent something → follow the reply again
         self._unread = False
@@ -4460,9 +4984,9 @@ class Overlay:
         def render():
             keep = c._sel                                   # zoom/resize must not lose a selection
             c.delete("all")
-            full = max(self.px(200), self.chat.winfo_width() - 2 * self.px(18))
-            maxw = max(self.px(140), int(full * 0.74))
-            padx, pady, rad = self.px(13), self.px(9), self.px(14)
+            full = max(self.px(200), self.chat.winfo_width() - 2 * self.px(UI_SPACE_LG))
+            maxw = max(self.px(140), min(int(full * 0.74), self.px(UI_USER_BUBBLE_MAX_W)))
+            padx, pady, rad = self.px(UI_SPACE_MD), self.px(UI_SPACE_SM), self.px(UI_RAD_CARD + 2)
             body_font = tkfont.Font(root=self.root, font=self.f_body)   # current zoom
             hint_font = tkfont.Font(root=self.root, font=self.f_small)
             c._overlay_fonts = [body_font, hint_font]       # keep refs so Tk won't GC them
@@ -4627,7 +5151,11 @@ class Overlay:
             self._claude_header = True
 
     def _header_text(self):
-        return "\n>_ Codex\n" if self.provider == "codex" else "\n✦ Claude\n"
+        if self.provider == "codex":
+            return "\n>_ Codex\n"
+        if self.provider == "agy":
+            return "\n◈ AntiGravity\n"
+        return "\n✦ Claude\n"
 
     def add_think(self, text):
         # Stream extended-thinking tokens as a muted block under the Claude header, before
@@ -4636,8 +5164,10 @@ class Overlay:
         self._md_finalize()              # seal any answer text before a (re-opened) thinking block
         self._ensure_header()
         if not self._thinking_active:
-            self._ins("\n◌ thinking\n" if self.provider == "codex" else "\n✻ thinking\n",
-                      "think_label")
+            lbl = ("\n◌ thinking\n" if self.provider == "codex"
+                   else "\n◇ thinking\n" if self.provider == "agy"
+                   else "\n✻ thinking\n")
+            self._ins(lbl, "think_label")
             self._thinking_active = True
         self._ins(text, "think")
 
@@ -6089,6 +6619,10 @@ class Overlay:
                                          or "authentication" in str(subtype or "")):
             return (f"Last turn ended with an error ({reason}). Codex's login is no longer "
                     "valid — sign in again in a terminal:  codex login")
+        if self.provider == "agy" and ("authentication" in str(subtype or "")
+                                       or "not signed in" in str(detail or "").lower()):
+            return (f"Last turn ended with an error ({reason}). AntiGravity isn't signed in — "
+                    "sign in again in a terminal:  agy login")
         if authstate.is_auth_error_text(detail) or authstate.is_auth_error_text(subtype):
             return (f"Last turn ended with an error ({reason}). The Claude CLI's login is no "
                     f"longer valid, so further messages will fail too — sign in again in a "
@@ -6117,8 +6651,14 @@ class Overlay:
         return "break"
 
     def _on_escape(self, e=None):
-        """Esc in the box: Stop the streaming reply (which also drops the line-up — see
-        _send_or_stop); with nothing streaming, clear any queued messages instead."""
+        """Esc dismisses open popovers first; otherwise stops the streaming reply or clears
+        any queued messages."""
+        if getattr(self, "_switch_panel", None) is not None:
+            self._dismiss_switch_prompt()
+            return "break"
+        if getattr(self, "_settings_panel", None) is not None:
+            self._close_settings_panel()
+            return "break"
         if self.busy:
             self._send_or_stop()
             return "break"
@@ -6144,8 +6684,8 @@ class Overlay:
         than only when the user sends and loses a message. Cheap: one stat(), plus a ~1KB
         JSON read only when the file changed. Recovery is announced too — after signing in
         elsewhere, the user shouldn't have to guess whether the overlay noticed."""
-        if self.provider == "codex":
-            return                       # Codex's login is polled by its worker ("codex_auth")
+        if self.provider in ("codex", "agy"):
+            return                       # Codex & AntiGravity logins are polled by their workers
         if now - self._auth_checked < AUTH_CHECK_INTERVAL:
             return
         self._auth_checked = now
@@ -6178,6 +6718,13 @@ class Overlay:
                                            or self.pending_images or self.pending_docs):
                 return False
             self.add_err("⚠ Codex is signed out — nothing was sent. Run  codex login  in a "
+                         "terminal; your message is still here.")
+            return True
+        if self.provider == "agy":
+            if not self._auth_dead or not (self._entry_text() or self.auto_shot or self.pending_shot
+                                           or self.pending_images or self.pending_docs):
+                return False
+            self.add_err("⚠ AntiGravity is signed out — nothing was sent. Run  agy login  in a "
                          "terminal; your message is still here.")
             return True
         # Nothing to send anyway (empty box, no auto-shot, no attachments): stay quiet and let
@@ -6325,9 +6872,30 @@ class Overlay:
             self._resume_btn = None
         if IMAGE_INPUT == "inline":
             paths = [s["path"] for s in (shots or [])] + list(images) + list(docs)
-            self.worker.ask(self._inline_text(text, shots, images, unchanged, docs), paths)
+            outgoing = self._inline_text(text, shots, images, unchanged, docs)
         else:
-            self.worker.ask(self._build_prompt(text, shots, images, docs), [])
+            paths = []
+            outgoing = self._build_prompt(text, shots, images, docs)
+        # First turn after a mid-chat "Transfer context" switch: prepend the compact
+        # canonical transcript once, then continue natively in the new provider's session.
+        handoff_from = getattr(self, "_handoff_from", None)
+        handoff_used = False
+        if getattr(self, "_handoff_pending", False) and self._chat_history:
+            ctx = _format_handoff_context(self._chat_history)
+            if ctx:
+                outgoing = f"{ctx}\n\n{outgoing}"
+                handoff_used = True
+            self._handoff_pending = False
+            self._handoff_from = None
+        user_idx = len(self._chat_history)
+        self._chat_history.append({
+            "role": "user",
+            "provider": self.provider,
+            "text": (text or "").strip() or label,
+        })
+        self._handoff_in_flight = ({"from": handoff_from, "user_idx": user_idx}
+                                   if handoff_used else None)
+        self.worker.ask(outgoing, paths)
         self._set_busy(True)
 
     # ── the type-ahead line-up (the CLI's message queue) ──
@@ -6468,7 +7036,7 @@ class Overlay:
             return
         try:
             frame.pack(fill="x", side="top", before=self.canvas,
-                       padx=self.px(24), pady=(self.px(2), 0))
+                       padx=self.px(UI_SPACE_LG), pady=(self.px(2), 0))
         except Exception:
             return
         glyph = "⏸" if self._queue_held else "⏳"
@@ -6967,6 +7535,13 @@ class Overlay:
                 self.add_sys(f"⚡ Full access: Codex runs in "
                              f"{self._codex_sandbox or 'its sandbox'}; {outside}. "
                              "Flip Read-only back on any time.")
+        elif changed and self.provider == "agy":
+            if ro:
+                self.add_sys("🔒 Read-only: AntiGravity runs in plan mode — it can inspect "
+                             "your screen and files, but won't edit or run changes.")
+            else:
+                self.add_sys(f"⚡ Full access ({mode}): AntiGravity can edit files and run "
+                             "commands without prompting. Flip Read-only back on any time.")
         elif changed and ro:
             self.add_sys("🔒 Read-only: Claude can see your screen, read files, and "
                          "answer — but won't edit anything or run commands.")
@@ -7012,19 +7587,29 @@ class Overlay:
         self._set_status("resetting…")
 
     def _own_compact_history(self):
-        """This agent's remembered compactions. Claude's call stays argument-free — the same
-        call it always was, which is also what the suite patches."""
-        return _compact_history("codex_compact_runs") if self.provider == "codex"             else _compact_history()
+        """This agent's remembered compactions."""
+        if self.provider == "codex":
+            return _compact_history("codex_compact_runs")
+        if self.provider == "agy":
+            return _compact_history("agy_compact_runs")
+        return _compact_history()
 
     def _session_key(self):
-        """Where the resumable conversation is remembered — one slot per agent, since a
-        Claude session id means nothing to Codex and vice versa."""
-        return "codex_last_session" if self.provider == "codex" else "last_session"
+        """Where the resumable conversation is remembered — one slot per agent."""
+        if self.provider == "codex":
+            return "codex_last_session"
+        if self.provider == "agy":
+            return "agy_last_session"
+        return "last_session"
 
     def _wipe_conversation(self, note):
-        """Everything Clear forgets on the UI side — shared with the Claude ⇄ Codex switch,
-        which is a Clear plus a new agent. `note` is what the dropped line-up is told."""
-        self._has_turns = False          # empty again → the switch unlocks
+        """Everything Clear forgets on the UI side — shared with fresh provider switches."""
+        self._has_turns = False          # empty again → switching is immediate
+        self._chat_history.clear()
+        self._handoff_pending = False
+        self._handoff_from = None
+        self._handoff_in_flight = None
+        self._turn_history_added = False
         self.chat.delete("1.0", "end")
         self._md_reset()                 # chat wiped → drop md tail/table/fence state + marks
         self._zoomables = []             # all embedded canvases were just destroyed with the text
@@ -7133,7 +7718,7 @@ class Overlay:
             # away when the next turn starts (add_user) or on reset. Re-collapsing redraws it.
             self.orb.place_forget()
             self.orb_name.place_forget()
-            self.root.minsize(self.px(330), self.px(300))
+            self.root.minsize(self.px(UI_WIN_MIN[0]), self.px(UI_WIN_MIN[1]))
             self.titlebar.pack(fill="x", side="top")
             self.hairline.pack(fill="x")
             self.statusline_frame.pack(fill="x", side="bottom")
@@ -7304,6 +7889,7 @@ class Overlay:
     # ── status / busy ──
     def _set_status(self, text):
         self.busy_lbl.configure(text=text)
+        self._fit_statusline_text()
 
     def _set_busy(self, busy):
         self.busy = busy
@@ -7313,24 +7899,90 @@ class Overlay:
         self._refresh_send()
         self._paint_provider_switch()
         self.busy_lbl.configure(text="thinking…" if busy else "")
+        self._fit_statusline_text()
+
+    def _fit_statusline_text(self):
+        avail = self._layout_width(getattr(self, "statusline_frame", None))
+        f = self.f_small
+        raw_model = self._model_label()
+        eff_txt = f"·  ⚡ {self.effort or 'default'} ▾"
+        ctx_full = f"·  {self._ctx_text()}"
+        ctx_short = f"·  {self._ctx_text().replace('context ', 'ctx ')}"
+        q_raw = self._quota_text()
+        q_full = f"·  {q_raw}" if q_raw else ""
+        q_short = f"·  {q_raw.replace('week ', 'wk ')}" if q_raw else ""
+        ver_raw = f"v{__version__}" + (" ⬆" if self._update_available else "")
+        ver_full = f"·  {ver_raw}"
+
+        if avail <= 1:
+            # Unmapped / headless fixture: keep full labels intact.
+            self.statusline.configure(text=f"{raw_model} ▾", fg=T["muted"])
+            self.effort_lbl.configure(text=eff_txt, fg=T["muted"])
+            self.ctx_lbl.configure(text=ctx_full, fg=self._ctx_color())
+            self.quota_lbl.configure(text=q_full, fg=self._gauge_color())
+            self.ver_lbl.configure(text=ver_full, fg=T["muted"])
+            return
+
+        busy_txt = self.busy_lbl.cget("text")
+        busy_w = (f.measure(busy_txt) + self.px(UI_SPACE_SM)) if busy_txt else 0
+        budget = avail - 2 * self.px(UI_SPACE_LG) - busy_w
+        gap_px = self.px(UI_SPACE_SM)
+
+        def total_w(mt, et, ct, qt, vt):
+            parts = [p for p in (mt, et, ct, qt, vt) if p]
+            return sum(f.measure(p) + self.px(4) for p in parts) + max(0, len(parts) - 1) * gap_px
+
+        m_txt = f"{raw_model} ▾"
+        c_txt, q_txt, v_txt = ctx_full, q_full, ver_full
+
+        # Progressive graceful compaction — drop low-priority items before truncating model.
+        if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget:
+            v_txt = "·  ⬆" if self._update_available else ""
+        if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget:
+            c_txt = ctx_short
+        if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget and q_txt:
+            q_txt = q_short
+        if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget:
+            short_m = raw_model.replace("claude-", "")
+            cand = f"{short_m} ▾"
+            if f.measure(cand) < f.measure(m_txt):
+                m_txt = cand
+        if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget and q_txt:
+            q_txt = ""
+        if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget:
+            c_txt = ""
+        if total_w(m_txt, eff_txt, c_txt, q_txt, v_txt) > budget:
+            fixed = total_w("", eff_txt, c_txt, q_txt, v_txt) + gap_px
+            room_m = max(self.px(72), budget - fixed)
+            if f.measure(m_txt) > room_m:
+                m_txt = self._truncate_to_px(f, raw_model, max(self.px(48), room_m - f.measure(" ▾"))) + " ▾"
+
+        self.statusline.configure(text=m_txt, fg=T["muted"])
+        self.effort_lbl.configure(text=eff_txt, fg=T["muted"])
+        self.ctx_lbl.configure(text=c_txt, fg=self._ctx_color())
+        self.quota_lbl.configure(text=q_txt, fg=self._gauge_color())
+        self.ver_lbl.configure(text=v_txt, fg=T["muted"])
 
     def _refresh_statusline(self):
-        # version goes last so it clips first if the window is narrow; ⬆ flags an update
-        ver = f"v{__version__}" + ("  ⬆" if self._update_available else "")
-        self.statusline.configure(text=f"{self._model_label()} ▾", fg=T["muted"])
-        self.effort_lbl.configure(text=f"·   ⚡ {self.effort or 'default'} ▾", fg=T["muted"])
-        self.ctx_lbl.configure(text=f"·   {self._gauge_text()}", fg=self._ctx_color())
-        q = self._quota_text()
-        self.quota_lbl.configure(text=(f"·   {q}" if q else ""), fg=self._gauge_color())
-        self.ver_lbl.configure(text=f"·   {ver}", fg=T["muted"])
+        self._fit_statusline_text()
         self._paint_quota_ring()
 
     def _model_label(self):
-        """The statusline's model name: Codex models by their display name (GPT-6-Astra)
-        when the model list has it, everything else as the worker reported it."""
+        """The statusline's model name: friendly display label for Codex and AntiGravity."""
         if self.provider == "codex":
             m = next((m for m in self._codex_models if m.get("id") == self._model), None)
             return (m or {}).get("label") or self._model or "Codex"
+        if self.provider == "agy":
+            if self._model:
+                m = next((m for m in self._agy_models if m.get("id") == self._model), None)
+                if m:
+                    return m.get("family_label") or m.get("label") or self._model
+                fam = next((g for g in agyworker.group_model_families(self._agy_models)
+                            if g["family_id"] == self._model), None)
+                if fam:
+                    return fam["family_label"]
+                return self._model
+            return "AntiGravity"
         return self._model or "Claude"
 
     # ── the middle of the statusline ──
@@ -7540,6 +8192,8 @@ class Overlay:
                 d.arc(box, -90, -90 + 360 * a[0], fill=a[1], width=lw)
         if self.provider == "codex":
             self._draw_prompt_pil(d, S)
+        elif self.provider == "agy":
+            self._draw_agy_pil(d, S)
         else:
             self._draw_spark_pil(d, S)
         self._ring_photo = ImageTk.PhotoImage(im.resize((sz, sz), Image.LANCZOS))
@@ -7573,24 +8227,45 @@ class Overlay:
         for x, y in pts[::2] + [(cx + r * 0.25, bot), (cx + r * 1.05, bot)]:
             d.ellipse([x - w / 2, y - w / 2, x + w / 2, y + w / 2], fill=col)
 
-    def _usage_panel_text(self):
-        """Everything about usage, in one aligned block, for the panel the mark opens.
+    def _draw_agy_pil(self, d, S):
+        """AntiGravity's mark at the centre of the rings: a sleek upward orbit/delta glyph."""
+        cx = cy = S / 2
+        r, w = S * _SPARK_R, max(1, round(S * 2.1 / 32))
+        col = T["accent"]
+        top = (cx, cy - r * 0.92)
+        bl = (cx - r * 0.85, cy + r * 0.72)
+        br = (cx + r * 0.85, cy + r * 0.72)
+        d.line([bl, top, br], fill=col, width=w, joint="curve")
+        d.ellipse([cx - w * 0.85, cy + r * 0.42 - w * 0.85,
+                   cx + w * 0.85, cy + r * 0.42 + w * 0.85], fill=col)
+        for x, y in (top, bl, br):
+            d.ellipse([x - w / 2, y - w / 2, x + w / 2, y + w / 2], fill=col)
 
-        No unlabelled gauge explains itself. What makes one learnable is being able to
-        interrogate it, and the answer belongs where the asking happened — beside the mark,
-        not down in a status row that then reflows under the cursor. Both allowance windows
-        and context sit here together because they are the same question asked three ways,
-        and because context's turns figure lives here rather than making the row grow."""
+    def _usage_panel_text(self):
+        """Everything about usage, in one aligned block, for the panel the mark opens."""
         rows = []
         wins = self._ring_windows()
         for key, label in (("five_hour", "5h"), ("week", "week")):
             u = (wins.get(key) or {}).get("utilization")
             if isinstance(u, bool) or not isinstance(u, (int, float)):
                 continue
-            if key == "week":    # the outer track is whichever long window binds — on a Codex
-                                 # business seat that is the seat's spend limit, not a week
+            if key == "week":
                 label = _QUOTA_WINDOWS.get(wins[key].get("window"), label)
             rows.append((label, f"{u * 100:.0f}%", self._quota_resets_text(wins[key])))
+        if self.provider == "agy" and self._agy_pools:
+            active_key = agyworker._pool_key_for_model(self._model)
+            for pkey, pdata in self._agy_pools.items():
+                if pkey == active_key:
+                    continue
+                pw = (pdata or {}).get("windows") or {}
+                bits = []
+                for wk, short in (("five_hour", "5h"), ("seven_day", "wk")):
+                    u = (pw.get(wk) or {}).get("utilization")
+                    if isinstance(u, (int, float)) and not isinstance(u, bool):
+                        bits.append(f"{short} {round(u * 100)}%")
+                if bits:
+                    tag = "3p" if pkey == "claude_gpt" else "gem"
+                    rows.append((tag, " ".join(bits), ""))
         if not rows:
             rows.append(("allowance", "—", "no reading yet"))
         p = self._ctx_pct
@@ -7623,6 +8298,10 @@ class Overlay:
             self.add_sys("◔ The ring on >_ is your Codex allowance — the inner arc is the "
                          "5-hour window, the outer one the weekly window or your seat's limit. "
                          "Hover the mark for the numbers.")
+            return
+        if self.provider == "agy":
+            self.add_sys("◔ The ring on ◈ is your AntiGravity allowance for the active model "
+                         "pool — inner arc is 5-hour, outer arc is weekly. Hover for all pools.")
             return
         self.add_sys("◔ The ring on ✻ is your plan allowance — the inner arc is the 5-hour "
                      "window, the outer one is weekly. Hover the mark for the numbers.")
@@ -8064,6 +8743,9 @@ class Overlay:
             if self.provider == "codex":
                 _compact_history_add(m.get("pre_tokens") or self._compact_pre, took,
                                      "codex_compact_runs")
+            elif self.provider == "agy":
+                _compact_history_add(m.get("pre_tokens") or self._compact_pre, took,
+                                     "agy_compact_runs")
             else:
                 _compact_history_add(m.get("pre_tokens") or self._compact_pre, took)
             final = self._format_compact_result(meta, took)
@@ -8116,13 +8798,13 @@ class Overlay:
         return f"✦ Compacted{el} — conversation history summarized; keep going."
 
     def _menu_models(self):
-        """The models to offer in the switcher: MODELS minus the families this login has no
-        access to. Hardcoding the full list meant offering Fable to a colleague whose CLI
-        has no Fable — and picking it raised no error, because the CLI silently falls back
-        to the account default, so the overlay just appeared to ignore the click. Falls back
-        to the full list whenever entitlement can't be read (see modelresolve)."""
+        """The models to offer in the switcher for the active provider."""
         if self.provider == "codex":
             return [(m["label"], m["id"]) for m in self._codex_models]
+        if self.provider == "agy":
+            catalog = self._agy_models or agyworker.fallback_models()
+            fams = agyworker.group_model_families(catalog)
+            return [(g["family_label"], g["family_id"]) for g in fams]
         if not MODEL_MENU_FILTER:
             return list(MODELS)
         try:
@@ -8151,7 +8833,7 @@ class Overlay:
         would skip the worker's effort compatibility check (see the codex_models event)."""
         if not self._chosen_model:
             return
-        if self.provider == "codex":
+        if self.provider in ("codex", "agy"):
             self._pending_model, self._chosen_model = self._chosen_model, None
             return
         self.worker.set_model(self._chosen_model)
@@ -8162,6 +8844,7 @@ class Overlay:
             self.add_sys("⏳ Finish (or Stop) the current reply before switching model.")
             return
         self._set_status("switching model…")
+        self._pending_model = None          # a manual pick beats any in-flight remembered load
         self._chosen_model = val            # a worker restarted for a CLI update gets it back
         _save_state(**{_model_state_key(self.provider): val})   # and so does the next launch
         self.worker.set_model(val)
@@ -8175,8 +8858,18 @@ class Overlay:
                 for lbl, v in self._effort_levels()]
 
     def _effort_levels(self):
-        """(label, value) per ⚡ level the live agent accepts. Codex: what the current model
-        advertises (model/list), so the menu never offers a level that model would refuse."""
+        """(label, value) per ⚡ level the live agent accepts."""
+        if self.provider == "agy":
+            catalog = self._agy_models or agyworker.fallback_models()
+            _, _, _, fam = agyworker.resolve_model_and_effort(catalog, self._model, self.effort)
+            efforts = (fam or {}).get("efforts") or []
+            if not efforts:
+                return AGY_EFFORT_LEVELS
+            own = (fam or {}).get("default_effort")
+            auto = (f"Auto (model default: {_AGY_EFFORT_LABELS.get(own, own)})"
+                    if own else "Auto (model default)")
+            return ([(_AGY_EFFORT_LABELS.get(e, e), e) for e in efforts]
+                    + [(auto, "auto")])
         if self.provider != "codex":
             return EFFORT_LEVELS
         m = next((m for m in self._codex_models if m.get("id") == self._model), None)
@@ -8220,7 +8913,7 @@ class Overlay:
         self.effort = level
         self._refresh_statusline()
         if changed:
-            _save_state(**{("codex_effort" if self.provider == "codex" else "effort"): level})
+            _save_state(**{_effort_state_key(self.provider): level})
             label = next((lbl for lbl, v in self._effort_levels() if v == level),
                          level or "default")
             self.add_sys(f"⚡ Effort is now {label}.")
@@ -8488,6 +9181,35 @@ class Overlay:
                                  "login on its own, no restart needed.")
         elif kind == "codex_sandbox":
             self._codex_sandbox = str(payload or "") or None
+        elif kind == "agy_models":
+            self._agy_models = [m for m in (payload or []) if isinstance(m, dict)]
+            pending, self._pending_model = self._pending_model, None
+            if pending and self.provider == "agy":
+                valid_ids = {m.get("id") for m in self._agy_models}
+                valid_fams = {g["family_id"] for g in agyworker.group_model_families(self._agy_models)}
+                if pending in valid_ids or pending in valid_fams:
+                    self._chosen_model = pending
+                    self.worker.set_model(pending)
+                else:
+                    _save_state(**{_model_state_key("agy"): None})
+            self._refresh_statusline()
+        elif kind == "agy_quota":
+            if isinstance(payload, dict) and self.provider == "agy":
+                self._agy_pools = dict(payload.get("pools") or {})
+                self._quota_polled = {"windows": dict(payload.get("windows") or {}),
+                                      "status": payload.get("status")}
+                self._refresh_statusline()
+                self._maybe_explain_ring()
+        elif kind == "agy_auth":
+            ok = bool((payload or {}).get("ok"))
+            if self.provider == "agy" and ok == self._auth_dead:
+                self._auth_dead = not ok
+                if ok:
+                    self.add_sys("✅ AntiGravity login restored — your next message will go through.")
+                else:
+                    self.add_err("⚠ AntiGravity isn't signed in, so every message would fail. "
+                                 "In a terminal, run:  agy login  — the overlay notices the new "
+                                 "login on its own, no restart needed.")
         elif kind == "approval":
             self._approval_card(payload if isinstance(payload, dict) else {})
         elif kind == "approval_resolved":
@@ -8495,6 +9217,7 @@ class Overlay:
         elif kind == "turn_done":
             self._md_finalize()          # the turn ended → give the last line full block styling
             self._finish_turn_copy()     # then a Copy button under the reply
+            self._finish_turn_history()  # canonical turn record for cross-provider transfer
             self._ctx_sample_due = True  # arm one burn-rate sample for the usage refresh coming
             self._set_busy(False)
             self._maybe_flag_done()      # badge the orb if this finished while collapsed
@@ -8583,6 +9306,7 @@ class Overlay:
             self._forget_sent_shots()
         elif kind == "error":
             self.add_err(str(payload))
+            self._rollback_failed_handoff()
             self._set_busy(False)
             # Any error may mean the turn (and its screenshot) never reached the model, or
             # that the worker reconnected into a fresh session. Deliberately coarse: the
@@ -8592,9 +9316,11 @@ class Overlay:
         elif kind == "result":
             self._md_finalize()          # finalize before any error line is appended
             self._finish_turn_copy()     # Copy button under whatever reply text we did get
+            self._finish_turn_history()  # canonical turn record for cross-provider transfer
             # the SDK reports a turn that ended in error here even when no exception was raised on
             # our side; surface it WITH the CLI's reason (subtype/result) instead of a generic line.
             if isinstance(payload, dict) and payload.get("is_error"):
+                self._rollback_failed_handoff()
                 self.add_err(self._format_turn_error(payload))
                 # A turn refused for allowance never reached Claude. Give the text back
                 # rather than make the user reconstruct it after a wait they didn't choose.
@@ -8612,6 +9338,7 @@ class Overlay:
                 # doesn't remove images that are already part of the conversation.)
                 self._pending_shot_hashes.clear()
             else:
+                self._handoff_in_flight = None
                 # Clean result: the model has verifiably seen this turn's images — they
                 # become the dedupe baseline.
                 self._sent_shot_hashes.update(self._pending_shot_hashes)
@@ -8818,10 +9545,15 @@ class Overlay:
 
     def _intro(self):
         self._ins(self._header_text(), "ah")
-        hello = ("Codex here — floating on top of everything. Ask me anything and I'll look "
-                 "at your screen to help.\n" if self.provider == "codex" else
-                 "Hi — I float on top of everything. Ask me anything and I'll look at "
-                 "your screen to help.\n")
+        if self.provider == "codex":
+            hello = ("Codex here — floating on top of everything. Ask me anything and I'll look "
+                     "at your screen to help.\n")
+        elif self.provider == "agy":
+            hello = ("AntiGravity here — floating on top of everything. Ask me anything and I'll "
+                     "look at your screen to help.\n")
+        else:
+            hello = ("Hi — I float on top of everything. Ask me anything and I'll look at "
+                     "your screen to help.\n")
         self._ins(hello + platform_text(
                   "Enter to send · Shift+Enter for a new line · Ctrl +/− to zoom text · "
                   "drag an edge to resize."), "a")
