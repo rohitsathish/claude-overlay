@@ -16,17 +16,18 @@ from conftest import FakeWorker, chat_text
 def _palette_pairs():
     for theme in ("light", "dark"):
         yield theme, co.THEMES[theme], co.CODEX_THEMES[theme]
+        yield theme, co.THEMES[theme], co.AGY_THEMES[theme]
 
 
-@pytest.mark.parametrize("theme,claude,codex", list(_palette_pairs()))
-def test_palettes_share_their_collisions(theme, claude, codex):
+@pytest.mark.parametrize("theme,claude,other", list(_palette_pairs()))
+def test_palettes_share_their_collisions(theme, claude, other):
     """_recolor maps by VALUE, so two roles equal in one palette must be equal in the other —
     otherwise a recoloured widget can't know which role it was painted with."""
-    roles = sorted(set(claude) & set(codex))
-    assert set(claude) <= set(codex), "every Claude role needs a Codex counterpart"
+    roles = sorted(set(claude) & set(other))
+    assert set(claude) <= set(other), "every Claude role needs a counterpart"
     for i, a in enumerate(roles):
         for b in roles[i + 1:]:
-            assert (claude[a].lower() == claude[b].lower()) == (codex[a].lower() == codex[b].lower()), \
+            assert (claude[a].lower() == claude[b].lower()) == (other[a].lower() == other[b].lower()), \
                 f"{theme}: {a}/{b} collide in one palette only"
 
 
@@ -225,7 +226,7 @@ def test_queued_messages_are_handed_back_on_a_forced_switch(overlay):
     assert "Switched to Codex" in chat_text(overlay) and "queued one" in chat_text(overlay)
 
 
-# ── the switch only works on an EMPTY conversation ──
+# ── mid-chat switching offers Transfer / Fresh / Cancel (no forced Clear) ──
 
 def _click(overlay, key):
     overlay._paint_provider_switch()
@@ -234,25 +235,39 @@ def _click(overlay, key):
     return overlay._provider_switch_click(type("E", (), {"x": (x0 + x1) / 2})())
 
 
-def test_a_sent_message_locks_the_switch_until_clear(overlay):
+def test_a_sent_message_opens_choice_card_without_forced_clear(overlay):
     old = overlay.worker
     overlay.add_user("what's on my screen?")
-    assert overlay.provider_switch.cget("cursor") == "arrow"
+    assert overlay.provider_switch.cget("cursor") == "hand2"
     _click(overlay, "codex")
     assert overlay.provider == "claude" and overlay.worker is old
     assert ("shutdown", ()) not in old.calls
-    assert "click Clear first" in chat_text(overlay)
-    overlay.reset()                                   # Clear → empty again → unlocked
+    assert overlay._switch_panel is not None
+    assert overlay._switch_panel._target == "codex"
+    assert overlay._switch_panel._streaming is False
+    assert set(overlay._switch_panel._buttons) == {"transfer", "fresh", "cancel"}
+    overlay._dismiss_switch_prompt()
+    assert overlay._switch_panel is None
+    assert overlay.provider == "claude"
+    overlay.reset()                                   # Clear → empty again → immediate switch
     assert overlay.provider_switch.cget("cursor") == "hand2"
     _click(overlay, "codex")
     assert overlay.provider == "codex"
+    assert overlay._switch_panel is None
 
 
-def test_no_switch_while_a_reply_is_streaming(overlay):
+def test_streaming_switch_opens_streaming_choice_card(overlay):
+    old = overlay.worker
     overlay._set_busy(True)
     assert overlay.switch_provider("codex") is False
-    assert overlay.provider == "claude"
-    assert "let this reply finish" in chat_text(overlay)
+    assert overlay.provider == "claude" and overlay.worker is old
+    assert overlay.busy is True
+    assert overlay._switch_panel is not None
+    assert overlay._switch_panel._streaming is True
+    assert "Stop" in overlay._switch_panel._buttons["transfer"].cget("text")
+    assert "Stop" in overlay._switch_panel._buttons["fresh"].cget("text")
+    overlay._dismiss_switch_prompt()
+    assert overlay.busy is True and overlay.provider == "claude"
 
 
 def test_queued_or_resumed_conversations_count_as_content(overlay):
@@ -274,12 +289,15 @@ def test_typed_text_and_attachments_do_not_lock_and_come_along(overlay):
     assert overlay.pending_images == ["C:/shot.png"]
 
 
-def test_the_lock_note_is_not_repeated_on_a_double_click(overlay):
+def test_double_click_keeps_a_single_choice_card(overlay):
     overlay.add_user("q")
     overlay._lock_told = 0.0
     overlay.switch_provider("codex")
+    first = overlay._switch_panel
     overlay.switch_provider("codex")
-    assert chat_text(overlay).count("click Clear first") == 1
+    assert overlay._switch_panel is not None
+    assert first.winfo_exists() == 0
+    assert "click Clear first" not in chat_text(overlay)
 
 
 # ── a CLI that isn't installed can't be switched to ──
@@ -328,6 +346,7 @@ def test_missing_cli_wins_over_the_empty_conversation_rule(overlay, monkeypatch)
     _click(overlay, "codex")
     text = chat_text(overlay)
     assert "isn't installed" in text and "click Clear first" not in text
+    assert overlay._switch_panel is None
 
 
 @pytest.mark.parametrize("wanted,ok,expect,noted", [

@@ -31,6 +31,12 @@ os.environ["CLAUDE_OVERLAY_CONFIG"] = os.path.join(
 # suite asserts the direct-CLI behaviour. tests/test_teamclaude.py turns it back on per test.
 os.environ["CLAUDE_OVERLAY_TEAMCLAUDE"] = "0"
 
+# Isolate from this machine's real ~/.claude/.credentials.json: an expired local login
+# must not make unrelated UI tests hold sends back. Auth tests override CLAUDE_CONFIG_DIR
+# or monkeypatch authstate.dead_reason per test.
+os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(
+    tempfile.gettempdir(), "claude_overlay_test_no_claude_dir")
+
 # Import the worker (and with it claude_agent_sdk) on the MAIN thread before any test
 # module can import claude_overlay, because that import starts a background thread doing
 # the same import. Two threads entering one package from different top-level modules take
@@ -158,6 +164,7 @@ def _overlay_singleton():
     mp = pytest.MonkeyPatch()
     mp.setattr(co, "ClaudeWorker", FakeWorker)
     mp.setattr(co, "CodexWorker", FakeWorker)     # the titlebar switch builds this one
+    mp.setattr(co, "AgyWorker", FakeWorker)       # and AntiGravity too
     # Both CLIs "installed", whatever this machine has: a CI runner has no codex, and the
     # switch tests must not depend on it. Tests of the missing-CLI path patch it per test.
     mp.setattr(co.Overlay, "_cli_available", lambda self, provider: True)
@@ -248,6 +255,14 @@ def _clean_overlay(ov):
             ov.switch_provider("claude", force=True)   # a test that switched to Codex must not leave the
     except Exception:                      # next one a Codex palette and worker
         pass
+    try:
+        ov._dismiss_switch_prompt()
+    except Exception:
+        pass
+    try:
+        ov._close_settings_panel()
+    except Exception:
+        pass
     ov._queue = []                      # BEFORE reset(): a leaked line-up would otherwise be
     ov._queue_hold = None               # dropped-with-a-note into the freshly wiped chat and
     ov._queue_held = False              # leave the next test a non-empty transcript
@@ -274,7 +289,13 @@ def _clean_overlay(ov):
     ov._quota = None                    # allowance readings are per-test: a leaked one would
     ov._quota_polled = None             # take the gauge slot away from the next test's context
     ov._quota_said = None
-    ov._cli_ok = {"claude": True, "codex": True}
+    ov._cli_ok = {"claude": True, "codex": True, "agy": True}
+    ov._chat_history = []
+    ov._handoff_pending = False
+    ov._handoff_from = None
+    ov._turn_history_added = False
+    ov._agy_models = []
+    ov._agy_pools = {}
     ov.__dict__.pop("_ring_told", None)   # …per agent, across Claude <-> Codex switches
     ov._codex_setup_btn_ref = None        # a "Set up Codex" click left working can't leak
     ov._ring_explained = False          # the ring introduces itself once; a leaked flag would
