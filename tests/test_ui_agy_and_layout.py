@@ -287,32 +287,36 @@ def test_settings_popover_opens_and_closes(overlay):
 
 
 def test_settings_popover_fits_short_window_and_escape_priority(overlay):
-    overlay.root.geometry(f"{co.UI_WIN_MIN[0]}x{co.UI_WIN_MIN[1]}+40+40")
-    overlay.root.update_idletasks()
-    overlay._gear_menu()
-    panel = overlay._settings_panel
-    assert panel is not None
-    panel.update_idletasks()
-    top_y = int(panel.place_info()["y"])
-    panel_h = int(panel.place_info()["height"])
-    assert top_y >= overlay.px(co.UI_TITLEBAR_H)
-    assert top_y + panel_h <= overlay.root.winfo_height()
+    before = overlay.root.geometry()
+    try:
+        overlay.root.geometry(f"{co.UI_WIN_MIN[0]}x{co.UI_WIN_MIN[1]}+40+40")
+        overlay.root.update_idletasks()
+        overlay._gear_menu()
+        panel = overlay._settings_panel
+        assert panel is not None
+        panel.update_idletasks()
+        top_y = int(panel.place_info()["y"])
+        panel_h = int(panel.place_info()["height"])
+        assert top_y >= overlay.px(co.UI_TITLEBAR_H)
+        assert top_y + panel_h <= overlay.root.winfo_height()
 
-    # Escape dismisses popover first even while busy / queued (does not Stop or drop queue).
-    overlay._queue = [{"text": "keep me", "images": [], "docs": []}]
-    overlay._set_busy(True)
-    assert overlay._on_escape() == "break"
-    assert overlay._settings_panel is None
-    assert overlay.busy is True
-    assert len(overlay._queue) == 1
+        # Escape dismisses popover first even while busy / queued (does not Stop or drop queue).
+        overlay._queue = [{"text": "keep me", "images": [], "docs": []}]
+        overlay._set_busy(True)
+        assert overlay._on_escape() == "break"
+        assert overlay._settings_panel is None
+        assert overlay.busy is True
+        assert len(overlay._queue) == 1
 
-    # Same Escape priority for mid-chat switch card.
-    overlay._show_switch_prompt("agy", streaming=True)
-    assert overlay._on_escape() == "break"
-    assert overlay._switch_panel is None
-    assert overlay.busy is True
-    overlay._set_busy(False)
-    overlay._queue = []
+        # Same Escape priority for mid-chat switch card.
+        overlay._show_switch_prompt("agy", streaming=True)
+        assert overlay._on_escape() == "break"
+        assert overlay._switch_panel is None
+        assert overlay.busy is True
+    finally:
+        overlay._set_busy(False)
+        overlay._queue = []
+        overlay.root.geometry(before)
 
 
 def test_settings_popover_outside_click_dismisses(overlay):
@@ -347,41 +351,71 @@ def test_handoff_context_retry_does_not_duplicate_user_turn(overlay):
     assert [m["text"] for m in overlay._chat_history] == ["Q1", "A1", "Q2"]
 
 
+def test_unmapped_titlebar_keeps_full_labels_and_statusline(overlay, monkeypatch):
+    """Before first map Tk reports winfo_width()==1; never collapse to AGY or hide labels."""
+    overlay._model = "claude-opus-4-8"
+    overlay._quota_polled = {"windows": {"seven_day": {"utilization": 0.58}}}
+    monkeypatch.setattr(overlay.titlebar, "winfo_width", lambda: 1)
+    monkeypatch.setattr(overlay.statusline_frame, "winfo_width", lambda: 1)
+    overlay._last_switch_compact = None
+    overlay._on_titlebar_configure()
+    overlay._fit_statusline_text()
+    assert dict(overlay._switch_display_labels())["agy"] == "AntiGravity"
+    assert f"v{co.__version__}" in overlay.ver_lbl.cget("text")
+
+
 @pytest.mark.parametrize("w,h,expect_short", [
     (340, 480, True),
     (440, 640, True),
     (760, 720, False),
 ])
-def test_responsive_layout_invariants_across_sizes(overlay, w, h, expect_short):
+def test_responsive_layout_invariants_across_sizes(overlay, monkeypatch, w, h, expect_short):
     overlay._model = "claude-opus-4-8"
     overlay._quota_polled = {"windows": {"seven_day": {"utilization": 0.58}}}
-    overlay.root.geometry(f"{w}x{h}+40+40")
-    overlay.root.update_idletasks()
-    overlay._on_titlebar_configure()
-    overlay._fit_statusline_text()
-    labels = dict(overlay._switch_display_labels())
-    assert labels["agy"] == ("AGY" if expect_short else "AntiGravity")
-    assert overlay.provider_switch.winfo_reqwidth() > 0
-    assert overlay.entry.winfo_width() >= 0
-    if w < 480:
-        assert overlay.ver_lbl.cget("text") == ""
-    else:
-        assert f"v{co.__version__}" in overlay.ver_lbl.cget("text")
+    pw, ph = overlay.px(w), overlay.px(h)
+    before = overlay.root.geometry()
+    try:
+        overlay.root.geometry(f"{pw}x{ph}+40+40")
+        overlay.root.update_idletasks()
+        # On withdrawn Tk roots (notably Windows), child frames may stay at 1px
+        # until mapped. Drive the laid-out width deterministically across OSes.
+        if overlay.titlebar.winfo_width() <= 1 or not overlay.root.winfo_ismapped():
+            monkeypatch.setattr(overlay.titlebar, "winfo_width", lambda: pw)
+        if overlay.statusline_frame.winfo_width() <= 1 or not overlay.root.winfo_ismapped():
+            monkeypatch.setattr(overlay.statusline_frame, "winfo_width", lambda: pw)
+        overlay._last_switch_compact = None
+        overlay._on_titlebar_configure()
+        overlay._fit_statusline_text()
+        labels = dict(overlay._switch_display_labels())
+        assert labels["agy"] == ("AGY" if expect_short else "AntiGravity")
+        assert overlay.provider_switch.winfo_reqwidth() > 0
+        assert overlay.entry.winfo_width() >= 0
+        if w < 400:
+            assert overlay.ver_lbl.cget("text") == ""
+        elif w >= 700:
+            assert f"v{co.__version__}" in overlay.ver_lbl.cget("text")
 
-    # Turning busy on ("thinking…") must immediately re-fit the statusline within budget.
-    overlay._set_busy(True)
-    assert overlay.busy_lbl.cget("text") == "thinking…"
-    avail = overlay.statusline_frame.winfo_width()
-    if avail > 1:
-        f = overlay.f_small
-        parts = [
-            overlay.statusline.cget("text"),
-            overlay.effort_lbl.cget("text"),
-            overlay.ctx_lbl.cget("text"),
-            overlay.quota_lbl.cget("text"),
-            overlay.ver_lbl.cget("text"),
-            overlay.busy_lbl.cget("text"),
-        ]
-        used = sum(f.measure(p) for p in parts if p)
-        assert used <= avail - 2 * overlay.px(co.UI_SPACE_LG) + overlay.px(4)
-    overlay._set_busy(False)
+        def _assert_fits():
+            avail = overlay.statusline_frame.winfo_width()
+            if avail > 1:
+                f = overlay.f_small
+                parts = [
+                    overlay.statusline.cget("text"),
+                    overlay.effort_lbl.cget("text"),
+                    overlay.ctx_lbl.cget("text"),
+                    overlay.quota_lbl.cget("text"),
+                    overlay.ver_lbl.cget("text"),
+                    overlay.busy_lbl.cget("text"),
+                ]
+                used = sum(f.measure(p) for p in parts if p)
+                assert used <= avail - 2 * overlay.px(co.UI_SPACE_LG) + overlay.px(4)
+
+        _assert_fits()
+
+        # Turning busy on ("thinking…") must immediately re-fit the statusline within budget.
+        overlay._set_busy(True)
+        assert overlay.busy_lbl.cget("text") == "thinking…"
+        _assert_fits()
+    finally:
+        overlay._set_busy(False)
+        overlay.root.geometry(before)

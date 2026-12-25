@@ -289,6 +289,7 @@ def _clean_overlay(ov):
     ov._quota = None                    # allowance readings are per-test: a leaked one would
     ov._quota_polled = None             # take the gauge slot away from the next test's context
     ov._quota_said = None
+    ov._update_available = None
     ov._cli_ok = {"claude": True, "codex": True, "agy": True}
     ov._chat_history = []
     ov._handoff_pending = False

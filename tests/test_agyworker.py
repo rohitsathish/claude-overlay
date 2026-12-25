@@ -1,5 +1,6 @@
 """Unit and subprocess integration tests for agyworker.py."""
 import json
+import ntpath
 import os
 import queue
 import sys
@@ -100,28 +101,34 @@ def test_agy_command_invalid_env_override_falls_back(monkeypatch):
     assert aw.agy_command() == ["/usr/local/bin/agy"]
 
 
-def test_candidate_paths_windows_include_winget_and_localappdata(tmp_path):
-    local = tmp_path / "Local"
-    winget_pkg = local / "Microsoft" / "WinGet" / "Packages" / "Google.AntigravityCLI_123"
-    winget_pkg.mkdir(parents=True)
-    exe = winget_pkg / "agy.exe"
-    exe.write_bytes(b"")
+def test_candidate_paths_windows_include_winget_and_localappdata(monkeypatch):
+    local = r"C:\Users\Tester\AppData\Local"
+    user = r"C:\Users\Tester"
+    roaming = r"C:\Users\Tester\AppData\Roaming"
+    pkg_root = ntpath.join(local, "Microsoft", "WinGet", "Packages")
+    winget_exe = ntpath.join(pkg_root, "Google.AntigravityCLI_123", "agy.exe")
+    monkeypatch.setattr(aw.os.path, "isdir", lambda p: p == pkg_root)
+    monkeypatch.setattr(
+        aw.glob, "glob",
+        lambda pat: [winget_exe] if "Google.AntigravityCLI*" in pat and pat.endswith(ntpath.join("Google.AntigravityCLI*", "agy.exe")) else [],
+    )
     env = {
-        "LOCALAPPDATA": str(local),
-        "USERPROFILE": str(tmp_path / "User"),
-        "APPDATA": str(tmp_path / "Roaming"),
+        "LOCALAPPDATA": local,
+        "USERPROFILE": user,
+        "APPDATA": roaming,
     }
-    paths = aw._candidate_agy_paths(env=env, platform_name="win32", home=str(tmp_path / "User"))
-    assert str(local / "Microsoft" / "WinGet" / "Links" / "agy.exe") in paths
-    assert str(exe) in paths
-    assert str(tmp_path / "User" / ".local" / "bin" / "agy.exe") in paths
-    assert str(tmp_path / "Roaming" / "npm" / "agy.cmd") in paths
+    paths = aw._candidate_agy_paths(env=env, platform_name="win32", home=user)
+    assert ntpath.join(local, "Microsoft", "WinGet", "Links", "agy.exe") in paths
+    assert winget_exe in paths
+    assert ntpath.join(user, ".local", "bin", "agy.exe") in paths
+    assert ntpath.join(roaming, "npm", "agy.cmd") in paths
 
 
 def test_candidate_paths_posix():
     paths = aw._candidate_agy_paths(env={}, platform_name="linux", home="/home/tester")
     assert "/home/tester/.local/bin/agy" in paths
     assert "/opt/homebrew/bin/agy" in paths
+    assert "/usr/local/bin/agy" in paths
 
 
 def test_agy_command_uses_fallback_candidate_when_not_on_path(monkeypatch, tmp_path):

@@ -38,7 +38,9 @@ import collections
 import glob
 import json
 import math
+import ntpath
 import os
+import posixpath
 import queue
 import re
 import shutil
@@ -119,32 +121,33 @@ def _candidate_agy_paths(env=None, platform_name=None, home=None):
     env = os.environ if env is None else env
     platform_name = sys.platform if platform_name is None else platform_name
     home = str(Path.home()) if home is None else str(home)
+    join = ntpath.join if platform_name == "win32" else posixpath.join
     out = []
     if platform_name == "win32":
         local = env.get("LOCALAPPDATA") or ""
         profile = env.get("USERPROFILE") or home
         appdata = env.get("APPDATA") or ""
         if local:
-            out.append(os.path.join(local, "Microsoft", "WinGet", "Links", "agy.exe"))
-            pkg_root = os.path.join(local, "Microsoft", "WinGet", "Packages")
+            out.append(join(local, "Microsoft", "WinGet", "Links", "agy.exe"))
+            pkg_root = join(local, "Microsoft", "WinGet", "Packages")
             if os.path.isdir(pkg_root):
                 for pat in (
-                    os.path.join(pkg_root, "Google.AntigravityCLI*", "agy.exe"),
-                    os.path.join(pkg_root, "Google.AntigravityCLI*", "*", "agy.exe"),
-                    os.path.join(pkg_root, "*Antigravity*", "agy.exe"),
+                    join(pkg_root, "Google.AntigravityCLI*", "agy.exe"),
+                    join(pkg_root, "Google.AntigravityCLI*", "*", "agy.exe"),
+                    join(pkg_root, "*Antigravity*", "agy.exe"),
                 ):
                     out.extend(sorted(glob.glob(pat)))
-            out.append(os.path.join(local, "Programs", "antigravity", "agy.exe"))
-            out.append(os.path.join(local, "Programs", "AntigravityCLI", "agy.exe"))
-            out.append(os.path.join(local, "Programs", "agy", "agy.exe"))
+            out.append(join(local, "Programs", "antigravity", "agy.exe"))
+            out.append(join(local, "Programs", "AntigravityCLI", "agy.exe"))
+            out.append(join(local, "Programs", "agy", "agy.exe"))
         if profile:
-            out.append(os.path.join(profile, ".local", "bin", "agy.exe"))
+            out.append(join(profile, ".local", "bin", "agy.exe"))
         if appdata:
-            out.append(os.path.join(appdata, "npm", "agy.cmd"))
-            out.append(os.path.join(appdata, "npm", "agy.exe"))
+            out.append(join(appdata, "npm", "agy.cmd"))
+            out.append(join(appdata, "npm", "agy.exe"))
     else:
         out.extend([
-            os.path.join(home, ".local", "bin", "agy"),
+            join(home, ".local", "bin", "agy"),
             "/opt/homebrew/bin/agy",
             "/usr/local/bin/agy",
         ])

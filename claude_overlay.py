@@ -2047,20 +2047,28 @@ class Overlay:
         c.bind("<Leave>", lambda e: self._provider_switch_motion(None))
         self._paint_provider_switch()
 
+    def _layout_width(self, widget):
+        """Laid-out pixel width of `widget`, or 0 while unmapped (Tk reports 1px)."""
+        if widget is None:
+            return 0
+        try:
+            w = widget.winfo_width()
+        except Exception:
+            return 0
+        return w if w > 1 else 0
+
     def _switch_display_labels(self):
         """Use full labels when the titlebar has room; compact 'AGY' on narrow overlays."""
-        bar = getattr(self, "titlebar", None)
-        avail = bar.winfo_width() if bar is not None else 0
-        compact = (0 < avail < self.px(480))
+        avail = self._layout_width(getattr(self, "titlebar", None))
+        compact = (1 < avail < self.px(480))
         return [(k, _PROVIDER_SHORT[k] if compact else lbl) for k, lbl in PROVIDERS]
 
     def _paint_provider_switch(self):
         c = getattr(self, "provider_switch", None)
         if c is None:
             return
-        bar = getattr(self, "titlebar", None)
-        avail = bar.winfo_width() if bar is not None else 0
-        tight = (0 < avail < self.px(405))
+        avail = self._layout_width(getattr(self, "titlebar", None))
+        tight = (1 < avail < self.px(405))
         items = self._switch_display_labels()
         f, pad, inset, h = self.f_switch, self.px(6 if tight else UI_SPACE_SM), self.px(2), self.px(UI_SWITCH_H)
         widths = [f.measure(lbl) + 2 * pad for _, lbl in items]
@@ -2664,9 +2672,8 @@ class Overlay:
         self._update_title_hint()
 
     def _on_titlebar_configure(self, _e=None):
-        bar = getattr(self, "titlebar", None)
-        avail = bar.winfo_width() if bar is not None else 0
-        key = (0 < avail < self.px(480), 0 < avail < self.px(405))
+        avail = self._layout_width(getattr(self, "titlebar", None))
+        key = (1 < avail < self.px(480), 1 < avail < self.px(405))
         if key != getattr(self, "_last_switch_compact", None):
             self._last_switch_compact = key
             self._sync_title_lbl_visibility(avail)
@@ -2678,7 +2685,7 @@ class Overlay:
         mark = getattr(self, "_mark", None)
         if lbl is None:
             return
-        tight = (0 < avail < self.px(405))
+        tight = (1 < avail < self.px(405))
         try:
             if tight and lbl.winfo_ismapped():
                 lbl.pack_forget()
@@ -7895,8 +7902,7 @@ class Overlay:
         self._fit_statusline_text()
 
     def _fit_statusline_text(self):
-        sl = getattr(self, "statusline_frame", None)
-        avail = sl.winfo_width() if sl is not None else 0
+        avail = self._layout_width(getattr(self, "statusline_frame", None))
         f = self.f_small
         raw_model = self._model_label()
         eff_txt = f"·  ⚡ {self.effort or 'default'} ▾"
