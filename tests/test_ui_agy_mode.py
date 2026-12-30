@@ -271,8 +271,7 @@ def test_agy_setup_button_runs_the_script_and_reports(overlay, monkeypatch):
     for t in list(__import__("threading").enumerate()):
         if t.name == "agy-setup":
             t.join(5)
-    while not overlay.ui_q.empty():          # one _poll may run out of its 12 ms on a busy PC,
-        overlay._poll()                      # and what it leaves would land in a later test
+    overlay._poll()
     assert calls == [1]
     assert "AGY is set up" in chat_text(overlay)
 

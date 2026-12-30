@@ -205,6 +205,17 @@ def _overlay_singleton():
     import tempfile
     from pathlib import Path as _Path
     mp.setattr(co, "STATE_FILE", _Path(tempfile.mkdtemp(prefix="ov_state_")) / "state.json")
+    # One _poll handles what fits in 12 ms; on a busy PC (the suite split across processes) that
+    # can be nothing, and what it leaves would land in a later test. Here one call takes it all.
+    real_poll = co.Overlay._poll
+
+    def poll_all(self):
+        real_poll(self)
+        for _ in range(200):
+            if self.ui_q.empty():
+                break
+            real_poll(self)
+    mp.setattr(co.Overlay, "_poll", poll_all)
     try:
         ov = co.Overlay()
     except Exception as e:
@@ -229,6 +240,11 @@ def _overlay_singleton():
 def _clean_overlay(ov):
     """Return the shared Overlay to a known baseline before each test."""
     import claude_overlay as co
+    # Hidden, as the suite promises: a test that let the event loop run may have let the startup
+    # taskbar nudge map the window, and a mapped one reports real (stale) widths.
+    if ov.root.state() != "withdrawn":
+        ov.root.withdraw()
+        ov.root.update_idletasks()
     # Cancel any after() timers a prior test may have scheduled (zoom re-render, region
     # re-apply, compaction animation, precapture) so none fires mid-next-test.
     for _attr in ("_rezoom_after", "_round_after", "_compact_anim_after",
@@ -244,6 +260,7 @@ def _clean_overlay(ov):
     # A CLI update a test claimed (a button click, an auto-update) and never finished: the
     # claim would refuse the next test's clicks and switches, a pause would leave it busy.
     ov._cli_op = None
+    ov.__dict__.pop("_cli_update_target", None)
     ov._cli_auto_queue = []
     ov._release_update_lock()           # an automatic overlay update a test started keeps the
     ov._ov_update_shown = False         # lock and the once-per-session offer flag otherwise
