@@ -58,6 +58,12 @@ os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(
 # time the background thread runs, everything it needs is already in sys.modules.
 import worker  # noqa: E402,F401
 
+# The AGY worker saves the model list it is told; the suite's fake lists must not replace this
+# machine's real one.
+import agyextra  # noqa: E402
+agyextra._CACHE = agyextra._CACHE.__class__(
+    tempfile.mkdtemp(prefix="ov_agy_")) / "agy_models_cache.json"
+
 # Belt-and-suspenders for the one Tk init (and any stray second root): pin the Tcl/Tk
 # library dirs so the interpreter always finds them.
 _tcl_root = os.path.join(sys.base_prefix, "tcl")
