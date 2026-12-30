@@ -123,9 +123,11 @@ def _file_version():
 # the real class in _worker_import rather than assigning the global — assigning it would
 # race that patch and could hand a test a real worker with a real `claude` connection.
 ClaudeWorker = None
-# The Codex & AntiGravity agents behind the titlebar switch — patch points exactly like
-# ClaudeWorker. Both modules are stdlib-only (no SDK chain to hide).
+# The Codex agent behind the titlebar switch — a patch point exactly like ClaudeWorker. Its
+# module is stdlib-only (no SDK chain to hide), so it is imported with the UI below and only
+# looked up here when the switch, or a remembered "codex", asks for it.
 CodexWorker = None
+# The AGY agent (the AGY CLI over ACP) — the same kind of patch point, stdlib-only too.
 AgyWorker = None
 _worker_import = {}                # "cls" on success, "err" on failure — set exactly once
 _worker_ready = threading.Event()
@@ -160,6 +162,7 @@ try:
     else:
         from win32utils import *
         from win32utils import _user32, _gdi32
+    import agyextra
     import agyworker
     import authstate
     import codexworker
@@ -175,10 +178,24 @@ except Exception as _e:
 # ───────────────────────────── the overlay UI ─────────────────────────────
 PLACEHOLDER = "Reply to Claude…"
 CODEX_PLACEHOLDER = "Ask Codex anything…"
-AGY_PLACEHOLDER = "Ask AntiGravity anything…"
-PROVIDERS = (("claude", "Claude"), ("codex", "Codex"), ("agy", "AntiGravity"))
-_PROVIDER_SHORT = {"claude": "Claude", "codex": "Codex", "agy": "AGY"}
-_PROVIDER_IDS = tuple(k for k, _ in PROVIDERS)
+AGY_PLACEHOLDER = "Ask AGY anything…"
+PROVIDERS = (("claude", "Claude"), ("codex", "Codex"), ("agy", "AGY"))   # the titlebar switch,
+                                                                         # left to right
+# The agents that aren't Claude: each drives its own CLI over a JSON-RPC protocol (Codex's
+# app-server, AGY's ACP), reports its own models, allowance and login, and asks for
+# approval through in-chat cards. Where the UI treats them alike it asks _is_alt().
+ALT_PROVIDERS = ("codex", "agy")
+
+
+def _is_alt(provider):
+    return provider in ALT_PROVIDERS
+
+
+def _agy_setup_runner():
+    """The platform layer's run_agy_setup, or None where that layer has none yet (the Mac
+    half of AGY mode is written on a Mac). Looked up at call time, like run_codex_setup, so
+    the test suite can patch it on this module."""
+    return globals().get("run_agy_setup")
 TOOL_ICONS = {
     "Read": "▤", "Write": "✎", "Edit": "✎", "MultiEdit": "✎", "NotebookEdit": "✎",
     "Bash": "❯", "BashOutput": "❯", "KillShell": "❯", "PowerShell": "❯",
@@ -574,39 +591,44 @@ def _startup_permission_mode():
     over the config default; PERMISSION_MODE seeds the first launch (no saved state).
     A remembered unlock launches straight in the full-access mode, so the session is
     born bypass-capable when full access means bypassPermissions — a running session
-    can never be ELEVATED to bypass later (see worker._bypass_capable)."""
+    can never be ELEVATED to bypass later (see worker._bypass_capable). Full access is
+    auto mode where the machine's policy forbids bypass (see config.full_access_mode)."""
     ro = (PERMISSION_MODE == "plan")
     saved = _load_state().get("read_only")
     if isinstance(saved, bool):
         ro = saved
-    full = PERMISSION_MODE if PERMISSION_MODE != "plan" else "bypassPermissions"
-    return ro, ("plan" if ro else full)
+    if ro:
+        return ro, "plan"
+    return ro, full_access_mode(PERMISSION_MODE, POLICY_FORBIDS_BYPASS, POLICY_FORBIDS_AUTO)
 
 
 def _startup_provider():
     """Which agent this launch starts with: the remembered titlebar switch over the config
     default (PROVIDER), like every other remembered toggle."""
+    names = dict(PROVIDERS)
     saved = _load_state().get("provider")
-    if saved in _PROVIDER_IDS:
+    if saved in names:
         return saved
-    return PROVIDER if PROVIDER in _PROVIDER_IDS else "claude"
+    return PROVIDER if PROVIDER in names else "claude"
+
+
+_CLI_NAMES = {"claude": "Claude Code CLI (`claude`)", "codex": "Codex CLI (`codex`)",
+              "agy": "AGY CLI (`agy`)"}
 
 
 def _resolve_startup_provider(wanted, cli_ok):
     """(provider to open on, note or None). The remembered agent wins — unless its CLI is
-    gone and another installed provider is available. None installed → keep the wish."""
+    gone and another one is installed, in which case opening on it would greet the user
+    with an error they can't act on from here. The fallback goes in switch order, Claude
+    first. None installed → keep the wish; its worker then says exactly what to install."""
     if cli_ok.get(wanted, True):
         return wanted, None
-    alt = next((p for p in _PROVIDER_IDS if p != wanted and cli_ok.get(p, False)), None)
-    if alt is None:
+    other = next((p for p, _ in PROVIDERS if p != wanted and cli_ok.get(p, False)), None)
+    if other is None:
         return wanted, None
     names = dict(PROVIDERS)
-    cli_labels = {
-        "claude": "Claude Code CLI (`claude`)",
-        "codex": "Codex CLI (`codex`)",
-        "agy": "AntiGravity CLI (`agy`)",
-    }
-    return alt, f"⇄ Opened in {names[alt]} — the {cli_labels.get(wanted, wanted)} isn't installed on this PC."
+    return other, (f"⇄ Opened in {names[other]} — the {_CLI_NAMES.get(wanted, wanted)} "
+                   "isn't installed on this PC.")
 
 
 # Every reasoning level a Codex model has been seen to advertise. The ⚡ menu offers what the
@@ -615,9 +637,9 @@ _CODEX_EFFORTS = {"", "auto", "none", "minimal", "low", "medium", "high", "xhigh
                   "ultra"}
 _CODEX_EFFORT_LABELS = {"none": "None", "minimal": "Minimal", "low": "Low", "medium": "Medium",
                         "high": "High", "xhigh": "Extra high", "max": "Max", "ultra": "Ultra"}
-_AGY_EFFORTS = {"", "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"}
-_AGY_EFFORT_LABELS = {"none": "None", "minimal": "Minimal", "low": "Low", "medium": "Medium",
-                      "high": "High", "xhigh": "Extra high", "max": "Max"}
+# AGY's Thinking Levels (agy's own config option "thought_level"), with agy's own names.
+_AGY_EFFORTS = {"", "low", "medium", "high", "xhigh"}
+_AGY_EFFORT_LABELS = {"low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra"}
 
 
 def _model_state_key(provider):
@@ -629,28 +651,24 @@ def _model_state_key(provider):
     return "model"
 
 
-def _effort_state_key(provider):
-    if provider == "codex":
-        return "codex_effort"
-    if provider == "agy":
-        return "agy_effort"
-    return "effort"
-
-
 def _startup_model(provider="claude"):
     """The model picked from the statusline menu last time, so a relaunch keeps it rather
     than going back to the configured default. Claude's is honoured only if the menu still
-    offers it; Codex's and AntiGravity's lists arrive dynamically after launch."""
+    offers it; Codex's and AGY's lists arrive after launch."""
     saved = _load_state().get(_model_state_key(provider))
     if not isinstance(saved, str) or not saved or len(saved) > 100:
         return None
-    if provider in ("codex", "agy"):
+    if _is_alt(provider):
         return saved if re.fullmatch(r"[\w.:\[\]/-]+", saved) else None
     return saved if saved in {v for _, v in MODELS} else None
 
 
 def _startup_effort(provider="claude"):
-    """The effort to LAUNCH the worker with: the remembered ⚡ choice over the config default."""
+    """The effort to LAUNCH the worker with: the remembered ⚡ choice — a deliberate user
+    choice, like Read-only and Window-only — over the config default, which seeds the
+    first launch. Only a level the menu can offer is honoured: a hand-edited or stale
+    state.json must not launch the CLI with a flag value it would reject. Each agent
+    remembers its own: Codex's and AGY's levels are different vocabularies."""
     if provider == "codex":
         saved = _load_state().get("codex_effort")
         return saved if isinstance(saved, str) and saved in _CODEX_EFFORTS else CODEX_EFFORT
@@ -750,7 +768,7 @@ _WORKER_EVENTS = frozenset({
     "turn_done", "session", "resumed", "resume_failed", "resume_lost", "compacting",
     "compact_done", "auto_compacted", "session_replaced", "error", "result", "status",
     "permission_mode", "effort", "system", "codex_models", "codex_quota", "codex_sandbox",
-    "codex_auth", "agy_models", "agy_quota", "agy_auth",
+    "codex_auth", "agy_models", "agy_quota", "agy_auth", "agy_mode",
     "approval", "approval_resolved"})
 
 # What _recolor walks: the colour options a Tk widget can carry, a canvas item can carry, and
@@ -778,6 +796,19 @@ class _CodexThreads:
             return True
         except Exception:
             return False
+
+
+class _AgyThreads:
+    """The past-conversation cards' store, for AGY. ACP can list and resume a session but
+    has no way to delete one, so the cards carry no ✕ (can_delete) — agy's own Agent View
+    (`agy agentview`) is where its conversations are archived or deleted."""
+    can_delete = False
+
+    def __init__(self, overlay):
+        self._ov = overlay
+
+    def delete(self, session):
+        return False
 
 
 class _WorkerSink:
@@ -819,6 +850,23 @@ def _cursor(name, corner=None):
     return name
 
 
+def _chord_letter(e):
+    """The letter of a Control/Command chord, lowercased. On a Mac with a non-Latin layout
+    active (Zhuyin, Pinyin, Kana…) Tk 9 names the key from that layout, so ⌘C arrives with
+    keysym "??" and matches no <Command-c>/<<Copy>> binding; its char is still "c", because
+    macOS types ⌘ shortcuts from the Latin layer."""
+    k = e.keysym.lower()
+    if IS_MAC and not (len(k) == 1 and k.isascii() and k.isalpha()):
+        k = (getattr(e, "char", "") or "").lower()
+    return k
+
+
+# What a ⌘ chord's letter stands for in a text field, when the layout hides the letter.
+_MAC_CHORD_EVENTS = {"c": "<<Copy>>", "x": "<<Cut>>", "v": "<<Paste>>", "a": "<<SelectAll>>"}
+# ⌘ zoom keys by the character typed: (Tk's name for the key on a Latin layout, zoom step).
+_MAC_ZOOM_KEYS = {"-": ("minus", -1), "0": ("0", 0), "=": ("equal", 1)}
+
+
 def round_rect(c, x1, y1, x2, y2, r, **kw):
     pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
            x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
@@ -857,9 +905,9 @@ class Overlay:
         self._switching = False            # re-entrancy guard for switch_provider
         self._codex_models = []            # [{id, label, efforts, …}] from codexworker
         self._codex_sandbox = None         # the sandbox Codex actually runs in (worker-reported)
-        self._agy_models = []              # [{id, label, family_id, family_label, effort}]
-        self._agy_pools = {}               # {"gemini": {...}, "claude_gpt": {...}}
-        self._approval_cards = {}          # pending Codex approval id → its in-chat card
+        self._agy_models = []              # the same shape, from agyworker
+        self._agy_mode = None              # the agy mode AGY actually runs in (worker-reported)
+        self._approval_cards = {}          # pending Codex/AGY approval id → its in-chat card
         self._has_turns = False            # something was asked (or resumed) in THIS conversation
         self._chat_history = []            # canonical turns for cross-provider context transfer
         self._handoff_pending = False      # next outgoing prompt includes _chat_history
@@ -876,10 +924,11 @@ class Overlay:
         self.share_visible = SHOW_IN_SCREEN_SHARE_DEFAULT   # True → overlay shows in screen shares
         # self.read_only was set above (worker launch); the toggle flips it via the
         # worker (confirmed async) and each confirmed change is persisted.
-        self._full_mode = (PERMISSION_MODE if PERMISSION_MODE != "plan"
-                           else "bypassPermissions")  # what Read-only OFF returns to: the
-                                                      # configured mode — unless that IS plan,
-                                                      # then the CLI default full-access mode
+        # What Read-only OFF returns to: the configured mode — unless that IS plan, then
+        # the full-access default (bypassPermissions, or auto where the policy forbids
+        # bypass; see config.full_access_mode).
+        self._full_mode = full_access_mode(PERMISSION_MODE, POLICY_FORBIDS_BYPASS,
+                                           POLICY_FORBIDS_AUTO)
         self.pending_shot = None
         self.pending_images: list = []
         self.pending_docs: list = []    # queued PDF/Word/PPT paths from the ⚙ picker —
@@ -920,7 +969,10 @@ class Overlay:
         self._capture_busy = False      # a background precapture grab is in flight
         self._paste_busy = False        # a background clipboard paste is in flight
         self._quitting = False          # make quit() idempotent (double-close → one teardown)
-        self._orb_imgs: dict = {}       # (size, hover) → PhotoImage cache for the orb
+        self._orb_imgs: dict = {}       # (agent, size, hover) → Tk image cache for the orb
+        self._orb_masks: dict = {}      # agent → its still icon's alpha (→ _orb_mask on a switch)
+        self._orb_px = 1                # image pixels per point of orb: 2 where _orb_tk_image can
+        self._orb_ns = 0                # ... hand AppKit the picture; counts the names it used
         # The collapsed orb as a desktop pet (orbpet.py). Everything below is idle unless the
         # overlay is collapsed with the setting on: the timer is armed on collapse and
         # cancelled on expand, so none of it can cost the expanded overlay anything.
@@ -930,7 +982,8 @@ class Overlay:
         self._pet_brain = orbpet.PetBrain()
         self._pet_frames = None         # {pose: PIL image}, drawn once on a background thread
         self._pet_rendering = False     # that thread is running
-        self._pet_photos: dict = {}     # pose → PhotoImage, made on first use
+        self._pet_lock = threading.Lock()   # frames are published / dropped under it
+        self._pet_photos: dict = {}     # (agent, pose) → Tk image, made on first use
         self._pet_rgns: dict = {}       # silhouette → HRGN we own (a copy goes to the window)
         self._pet_extras = False        # HRGN of name pill ∪ done-badge; False = not built yet
         self._pet_pose = orbpet.REST    # what the orb is showing
@@ -1084,7 +1137,12 @@ class Overlay:
             self.s = 1.0                       # Tk works in points there; the OS scales
         else:
             self.root.overrideredirect(True)   # (macOS: after the geometry, below)
-        self._apply_app_icon()                 # Clawd icon for the taskbar button / alt-tab
+        self._apply_app_icon()                 # the agent's icon for Alt-Tab / the Dock tile
+        try:
+            if IS_MAC and "nsimage" in self.root.tk.call("image", "types"):   # Tk 9
+                self._orb_px = 2
+        except Exception:
+            pass
         self.root.configure(bg=T["bg"])
         self.root.attributes("-topmost", True)
         if WINDOW_ALPHA < 1.0:   # avoid WS_EX_LAYERED, which ignores SetWindowRgn rounding
@@ -1119,6 +1177,7 @@ class Overlay:
         pick = lambda cands: next((c for c in cands if c in avail), cands[-1])
         self.sans, self.serif, self.mono = pick(FONT_SANS), pick(FONT_SERIF), pick(FONT_MONO)
         self.codex_title_fam = pick(FONT_CODEX_TITLE)   # Codex's wordmark is a plain sans
+        self.agy_title_fam = pick(FONT_AGY_TITLE)       # …and so is AGY's
         self.zoom = 1.0
         self._fonts = []   # (Font, base_logical_size) → reconfigured live on Ctrl +/-
         # Embedded canvases (user bubbles, tool chips, tables, Copy buttons) are fixed-size and
@@ -1130,8 +1189,7 @@ class Overlay:
             f = tkfont.Font(family=fam, size=-self.px(base), **k)
             self._fonts.append((f, base))
             return f
-        self.f_title = mk(self.serif if self.provider == "claude" else self.codex_title_fam,
-                          16, weight="bold")
+        self.f_title = mk(self._title_family(), 16, weight="bold")
         self.f_body  = mk(self.sans, 15)
         self.f_small = mk(self.sans, 12)
         self.f_chip  = mk(self.sans, 11, weight="bold")
@@ -1189,8 +1247,16 @@ class Overlay:
             self.add_sys(f"⚠ {USER_CONFIG_FILE.name}: {w}")
         if self._startup_note:
             self.add_sys(self._startup_note)
-        if not self._maybe_report_codex_setup():
+        codex_known = bool(_load_state().get("codex_intro_shown"))
+        said = self._maybe_report_codex_setup()
+        if not said:
             self._maybe_announce_codex()
+            said = not codex_known and self.provider != "codex"
+        # AGY's own introduction waits for a launch where Codex's had nothing to say, so a
+        # fresh install isn't greeted with two "New:" notes at once; a failed AGY setup is
+        # reported regardless — it is news the user acted on.
+        if not self._maybe_report_agy_setup() and not said:
+            self._maybe_announce_agy()
         self._maybe_offer_resume()
 
         # First paint, THEN the worker. update() maps and draws the window built above, so
@@ -1251,14 +1317,17 @@ class Overlay:
             self.root.bind_all("<TouchpadScroll>", self._on_touchpad_embedded, add="+")
         except tk.TclError:
             pass                                   # Tk 8.6: the wheel event covers both
-        # Launching an accessory app doesn't bring it forward by itself (there is no Dock
-        # tile to activate), so take the keyboard the way the hotkey path does — the
-        # window should be ready to type into the moment it appears, as on Windows.
+        # Take the keyboard the way the hotkey path does — the window should be ready to
+        # type into the moment it appears, as on Windows.
         self.root.after(160, lambda: (self._force_foreground(), self._safe_focus_entry()))
-        # An accessory app has no menu bar, so there is no Quit item to carry ⌘Q.
+        # Without a Dock tile (TASKBAR_BUTTON off) there is no menu bar to carry ⌘Q.
         self.root.bind_all("<Command-q>", lambda e: self.quit())
+        self.root.bind_all("<Command-Key>", self._mac_chord_by_letter, add="+")
         try:
             self.root.createcommand("::tk::mac::Quit", self.quit)
+            self.root.createcommand("::tk::mac::ReopenApplication",
+                                    lambda *a: self.root.after_idle(self._dock_reopen))
+            self.root.configure(menu=tk.Menu(self.root))   # not Tk's File ▸ Run Widget Demo…
         except Exception:
             pass
         # Without Screen Recording permission a capture doesn't fail — it comes back
@@ -1325,32 +1394,28 @@ class Overlay:
             sink = _WorkerSink(self.ui_q, self, self._worker_gen)
         return cls(sink, permission_mode=mode, effort=self.effort)
 
-    # ── Provider switching (Claude | Codex | AntiGravity) ──
-    def _provider_name(self):
-        return dict(PROVIDERS).get(getattr(self, "provider", "claude"), "Claude")
+    # ── Claude | Codex | AGY ──
+    def _provider_name(self, provider=None):
+        return dict(PROVIDERS).get(provider or getattr(self, "provider", "claude"), "Claude")
+
+    def _title_family(self):
+        return {"codex": self.codex_title_fam, "agy": self.agy_title_fam}.get(self.provider,
+                                                                              self.serif)
 
     @staticmethod
     def _palette_for(provider):
-        if provider == "codex":
-            src = CODEX_THEMES
-        elif provider == "agy":
-            src = AGY_THEMES
-        else:
-            src = THEMES
+        src = {"codex": CODEX_THEMES, "agy": AGY_THEMES}.get(provider, THEMES)
         return dict(src.get(THEME, src["light"]))
 
     @staticmethod
     def _claude_palette():
-        """Claude's colours whatever the switch says — the collapsed orb keeps its Clawd
-        look in all modes."""
+        """Claude's colours whatever the switch says — the collapsed orb's canvas and name
+        pill keep them in every mode (the icon drawn on it is the live agent's)."""
         return THEMES.get(THEME, THEMES["light"])
 
     def _placeholder(self):
-        if self.provider == "codex":
-            return CODEX_PLACEHOLDER
-        if self.provider == "agy":
-            return AGY_PLACEHOLDER
-        return PLACEHOLDER
+        return {"codex": CODEX_PLACEHOLDER, "agy": AGY_PLACEHOLDER}.get(self.provider,
+                                                                        PLACEHOLDER)
 
     def _commit_partial_turn_to_history(self):
         """Record an in-progress streamed reply before interrupting for a context transfer."""
@@ -1402,7 +1467,7 @@ class Overlay:
           turns on the first prompt sent to `target` (then continues natively).
         - `mode="fresh"` (or `force=True`): clears the chat and starts fresh on `target`.
         Returns True iff the switch actually ran."""
-        if target not in _PROVIDER_IDS:
+        if target not in dict(PROVIDERS):
             return False
         if target == self.provider or self._switching:
             return False
@@ -1455,10 +1520,10 @@ class Overlay:
             self._codex_models = []
             self._codex_sandbox = None
             self._agy_models = []
-            self._agy_pools = {}
-            self._sessions_loading = False
-            self._auth_dead = self._auth_told = False
-            self._auth_checked = 0.0
+            self._agy_mode = None
+            self._sessions_loading = False              # the old agent's answer is dropped
+            self._auth_dead = self._auth_told = False   # a dead Claude login says nothing
+            self._auth_checked = 0.0                    # about Codex, and vice versa
             try:
                 self._usage_poll.stop()
             except Exception:
@@ -1534,11 +1599,7 @@ class Overlay:
 
     @staticmethod
     def _cli_name(provider):
-        if provider == "codex":
-            return "Codex CLI (`codex`)"
-        if provider == "agy":
-            return "AntiGravity CLI (`agy`)"
-        return "Claude Code CLI (`claude`)"
+        return _CLI_NAMES.get(provider, _CLI_NAMES["claude"])
 
     def _cli_available(self, provider):
         """Is this agent's CLI installed — found the way its worker will look for it."""
@@ -1572,12 +1633,20 @@ class Overlay:
                 "progress, and Codex is clickable as soon as it's done. (By hand, it's  npm "
                 "install -g @openai/codex  — needs Node.js 18+ — then  codex login.)")
             return
+        if target == "agy" and self._can_setup_agy():
+            self._offer_agy_setup(
+                "⇄ Can't switch to AGY yet: the AGY CLI (`agy`) isn't installed on this "
+                "PC. One click installs it and signs you in with your Google account — a "
+                "console window shows the progress, and AGY is clickable as soon as it's done. "
+                "(By hand, it's  irm https://antigravity.google/cli/install.ps1 | iex  in "
+                "PowerShell, then  agy login.)")
+            return
         if target == "codex":
             how = ("install it with  npm install -g @openai/codex  (needs Node.js 18+), then "
                    "codex login  in a terminal — or re-run setup.cmd, which does both")
         elif target == "agy":
-            how = ("install it via WinGet (winget install Google.AntigravityCLI) or the "
-                   "AntiGravity CLI installer, then run  agy login  in a terminal")
+            how = ("install it with  irm https://antigravity.google/cli/install.ps1 | iex  in "
+                   "PowerShell, then  agy login  — or re-run setup.cmd, which does both")
         else:
             how = ("install it with  irm https://claude.ai/install.ps1 | iex  in PowerShell, "
                    "then  claude auth login  — or re-run setup.cmd, which does both")
@@ -1755,6 +1824,161 @@ class Overlay:
             self.add_err("Couldn't start install-codex.cmd from the app folder. Install Codex "
                          "by hand:  npm install -g @openai/codex  (needs Node.js 18+), then  "
                          "codex login  — or re-run setup.cmd, which does both.")
+
+    # ── AGY setup: the same three paths as Codex's (introduction, a failed setup reported
+    # at the next launch, the one-click button), around install-agy.cmd ──
+    _AGY_HOW = ("irm https://antigravity.google/cli/install.ps1 | iex  in PowerShell, then  "
+                "agy login")
+    _AGY_SETUP_FAILED = {
+        "install-failed": "the AGY CLI couldn't be installed",
+        "login-failed": "the AGY CLI installed, but the sign-in didn't finish",
+    }
+
+    def _maybe_announce_agy(self):
+        """Once per install, on the first launch of a build that has AGY mode: say it's there
+        and what it takes on THIS machine — install, sign in, or just click. Signed-in is
+        judged by agy's own stored login file existing (never read), the way Codex's intro
+        judges auth.json; the worker re-checks with `agy login --status` once it runs."""
+        if _load_state().get("agy_intro_shown"):
+            return
+        _save_state(agy_intro_shown=True)
+        if self.provider == "agy":
+            return
+        if not self._cli_ok.get("agy") and self._can_setup_agy():
+            self._offer_agy_setup("✨ New: AGY mode — use Google's AGY agent in this "
+                                  "same window from the AGY side of the titlebar switch, on "
+                                  "your own Google sign-in. It needs the AGY CLI, "
+                                  "which isn't on this PC yet — one click installs it and "
+                                  "signs you in:")
+            return
+        if not self._cli_ok.get("agy"):
+            self.add_sys("✨ New: AGY mode — click AGY in the titlebar to use Google's "
+                         "AGY agent in this same window. It needs the AGY "
+                         f"CLI: {self._AGY_HOW} (or re-run setup.cmd, which does both).")
+            return
+        creds = os.path.join(os.path.expanduser("~"), ".gemini", "oauth_creds.json")
+        if os.path.isfile(creds):
+            self.add_sys("✨ New: AGY mode — click AGY in the titlebar to use Google's "
+                         "AGY agent in this same window. It uses the agy sign-in you "
+                         "already have, so there's nothing to set up.")
+        elif self._can_setup_agy():
+            self._offer_agy_setup("✨ New: AGY mode — click AGY in the titlebar to use Google's "
+                                  "AGY agent in this same window. Sign in to agy once "
+                                  "first:", signin=True)
+        else:
+            self.add_sys("✨ New: AGY mode — click AGY in the titlebar to use Google's "
+                         "AGY agent in this same window. Sign in once first with  "
+                         "agy login  in a terminal.")
+
+    def _maybe_report_agy_setup(self):
+        """Say once, at launch, that the AGY setup an update (or setup.cmd) TRIED didn't
+        finish, with the button that retries it — install-agy.cmd leaves "<mode> <exit
+        code> <what failed>" in agy-setup-result exactly as install-codex.cmd does (see
+        _maybe_report_codex_setup for why). True when it said something."""
+        f = STATE_FILE.parent / "agy-setup-result"
+        try:
+            parts = f.read_text("ascii", "replace").split()
+        except OSError:
+            return False
+        try:
+            f.unlink()
+        except OSError:
+            pass
+        why = parts[2] if len(parts) >= 3 else ""
+        reason = self._AGY_SETUP_FAILED.get(why)
+        if not reason or self.provider == "agy":
+            return False
+        installed = bool(self._cli_ok.get("agy"))
+        if installed and why != "login-failed":
+            return False                 # installed some other way since
+        _save_state(agy_intro_shown=True)
+        where = "Setup" if parts[0] == "--from-setup" else "The update"
+        if self._can_setup_agy():
+            self._offer_agy_setup(f"⚠ {where} tried to set up AGY mode, but {reason} (its "
+                                  "console window said why). One click tries again:",
+                                  signin=installed)
+        else:
+            self.add_sys(f"⚠ {where} tried to set up AGY mode, but {reason}. To finish it, "
+                         f"run  {self._AGY_HOW}.")
+        return True
+
+    def _can_setup_agy(self):
+        return (_agy_setup_runner() is not None
+                and os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                AGY_SETUP_SCRIPT)))
+
+    def _offer_agy_setup(self, text, signin=False):
+        """A note plus the one-click "Set up AGY" button: install-agy.cmd in its own console
+        installs the AGY CLI (Google's official installer) and runs `agy login` —
+        the same script setup.cmd and update.cmd run."""
+        if self._agy_setup_running():
+            return
+        self.add_sys(text)
+        self.chat.insert("end", "\n")
+        self.chat.window_create("end", window=self._agy_setup_btn(signin),
+                                padx=self.px(16), pady=self.px(2))
+        self.chat.insert("end", "\n")
+        self._scroll_follow()
+        self._prune_chat()
+
+    def _agy_setup_running(self):
+        live = getattr(self, "_agy_setup_btn_ref", None)
+        if live is not None and getattr(live, "_ustate", "") == "working":
+            self.add_sys("AGY setup is already running in its console window — finish it "
+                         "there, and the result shows up here.")
+            return True
+        return False
+
+    def _agy_setup_btn(self, signin=False):
+        def work():
+            run = _agy_setup_runner()        # looked up at click time, so it stays patchable
+            rc = run() if run else None
+            return rc == 0, "" if rc is None else str(rc)
+
+        def done():
+            if self.provider != "agy":
+                self.switch_provider("agy")
+        here = self.provider == "agy"
+        return self._one_click_update_btn(
+            {"idle": "→  Sign in to AGY" if signin else "⬇  Install AGY CLI & sign in",
+             "working": "Setting up AGY…  (in the console window)",
+             "done": "✓  AGY is ready" if here else "✓  AGY is ready — switch to it",
+             "error": "⚠  Not finished — click to retry"},
+            work, "agy-setup", "_agy_setup_btn_ref", "agy_setup_result", on_done=done,
+            can_start=lambda: not self._agy_setup_running())
+
+    def _show_agy_setup_result(self, payload):
+        """install-agy.cmd's exit code, said in words: 0 ready, 2 installed but not signed
+        in, 3 not installed, "" couldn't run."""
+        try:
+            ok, msg = payload
+        except Exception:
+            ok, msg = False, ""
+        c = getattr(self, "_agy_setup_btn_ref", None)
+        if c is not None:
+            try:
+                c._set_ustate("done" if ok else "error")
+            except Exception:
+                pass
+        self._refresh_cli_ok()
+        self._paint_provider_switch()
+        if ok:
+            if self.provider == "agy":
+                getattr(self.worker, "recheck_auth", lambda: None)()
+                self.add_sys("✅ AGY is signed in — your next message will go through.")
+            else:
+                self.add_sys("✅ AGY is set up. Click AGY in the titlebar (or the button "
+                             "above) to switch to it.")
+        elif msg == "2":
+            self.add_err("The AGY CLI is installed, but not signed in yet. Click the "
+                         "button to sign in, or run  agy login  in a terminal.")
+        elif msg == "3":
+            self.add_err("The AGY CLI didn't install — its console window said why. "
+                         f"Click the button to try again, or install it by hand:  {self._AGY_HOW}.")
+        else:
+            self.add_err(f"Couldn't start {AGY_SETUP_SCRIPT} from the app folder. Install "
+                         f"the AGY CLI by hand:  {self._AGY_HOW}  — or re-run "
+                         "setup.cmd, which does both.")
 
     def _switch_locked(self):
         """Why the agent can't change right now — "busy" or "content" — or None.
@@ -1955,12 +2179,15 @@ class Overlay:
         T.update(self._palette_for(self.provider))
         self._recolor(old, T)
         try:
-            self.f_title.configure(family=(self.serif if self.provider == "claude"
-                                           else self.codex_title_fam))
+            self.f_title.configure(family=self._title_family())
         except Exception:
             pass
         self._send_imgs.clear()            # cached per state, painted in the old accent
         self._apply_name(self.overlay_name)
+        try:
+            self._orb_restyle()
+        except Exception as e:
+            dbg("provider_look", f"_orb_restyle: {type(e).__name__}: {e}")
         if getattr(self, "_ph_active", False):
             try:
                 self.entry.delete("1.0", "end")
@@ -1985,7 +2212,7 @@ class Overlay:
         value equal to old[role] is rewritten to new[role]. That is only unambiguous because
         the paired palettes share their collisions (two roles equal in one are equal in the
         other — see CODEX_THEMES). The collapsed orb and its name pill are skipped: they keep
-        the Clawd look in both modes. Returns how many values changed (for the tests)."""
+        Claude's colours in every mode. Returns how many values changed (for the tests)."""
         cmap = {}
         for role, v in old.items():
             if role in new and isinstance(v, str):
@@ -2036,7 +2263,7 @@ class Overlay:
         return n
 
     def _build_provider_switch(self, bar):
-        """A three-segment pill — Claude | Codex | AntiGravity (AGY when narrow)."""
+        """A segmented pill — Claude | Codex | AGY — with the live agent's segment raised."""
         c = tk.Canvas(bar, bg=T["bg"], highlightthickness=0, cursor="hand2", takefocus=0)
         c.pack(side="right", padx=(0, self.px(UI_SPACE_SM)))
         self.provider_switch = c
@@ -2057,19 +2284,13 @@ class Overlay:
             return 0
         return w if w > 1 else 0
 
-    def _switch_display_labels(self):
-        """Use full labels when the titlebar has room; compact 'AGY' on narrow overlays."""
-        avail = self._layout_width(getattr(self, "titlebar", None))
-        compact = (1 < avail < self.px(480))
-        return [(k, _PROVIDER_SHORT[k] if compact else lbl) for k, lbl in PROVIDERS]
-
     def _paint_provider_switch(self):
         c = getattr(self, "provider_switch", None)
         if c is None:
             return
         avail = self._layout_width(getattr(self, "titlebar", None))
         tight = (1 < avail < self.px(405))
-        items = self._switch_display_labels()
+        items = PROVIDERS
         f, pad, inset, h = self.f_switch, self.px(6 if tight else UI_SPACE_SM), self.px(2), self.px(UI_SWITCH_H)
         widths = [f.measure(lbl) + 2 * pad for _, lbl in items]
         width = sum(widths) + 2 * inset
@@ -2318,26 +2539,27 @@ class Overlay:
         old CLI silently runs an older model. Silent on any failure (no npm, offline, corporate
         proxy) so it never blocks or nags; the check is throttled to once/day inside cliupdate.
 
-        With CLI_AUTO_UPDATE (the default) it is the launch's look at BOTH CLIs, asked fresh
-        every launch rather than once a day, and a behind CLI that npm installed is updated
-        on its own (_auto_update_cli); one npm didn't install gets the notice as before."""
+        With CLI_AUTO_UPDATE (the default) it is the launch's look at EVERY agent's CLI, asked
+        fresh every launch rather than once a day, and a behind CLI the overlay can update is
+        updated on its own (_auto_update_cli): one npm installed, or agy (`agy update`; agy's
+        own background updater can't be counted on when all that ever runs is `agy acp`).
+        Any other install gets the notice as before."""
         cli = self.provider
-        if cli not in ("claude", "codex"):
-            return                       # AntiGravity updates via `agy update` / WinGet, not npm
         checked = self.__dict__.setdefault("_cli_update_checked", set())
         if not CLI_UPDATE_CHECK or cli in checked:
             return                       # once per agent per session (the switch re-calls this)
         auto = bool(CLI_AUTO_UPDATE)
-        clis = [cli] + ([c for c in ("claude", "codex") if c != cli and c not in checked]
+        clis = [cli] + ([c for c, _ in PROVIDERS if c != cli and c not in checked]
                         if auto else [])
         checked.update(clis)
         def work():
             for c in clis:               # the live agent's first: it's the one in use
                 try:
-                    from cliupdate import check_update, npm_managed
-                    info = check_update(force=auto, cli=c)
+                    import cliupdate
+                    gate = getattr(cliupdate, "can_auto_update", cliupdate.npm_managed)
+                    info = cliupdate.check_update(force=auto, cli=c)
                     if info and info.get("behind"):
-                        kind = "cli_auto_update" if auto and npm_managed(c) else "cli_update"
+                        kind = "cli_auto_update" if auto and gate(c) else "cli_update"
                         self.ui_q.put((kind, dict(info, cli=c)))
                 except Exception:
                     pass
@@ -2381,14 +2603,18 @@ class Overlay:
         return _user32.GetAncestor(self.root.winfo_id(), 2) or self.root.winfo_id()
 
     def _apply_app_icon(self):
-        """Give the window (hence the taskbar button + alt-tab) the Clawd icon."""
-        if not APP_ICON:
+        """Give the window (hence Alt-Tab, or the Dock tile) the live agent's icon: Clawd, or
+        the Codex / AGY logo. The Windows taskbar button stays Clawd (_set_taskbar_button)."""
+        icon = self._app_icon()
+        if not icon:
             return
         try:
-            p = Path(APP_ICON)
+            p = Path(icon)
             if not p.is_absolute():
-                p = Path(__file__).with_name(APP_ICON)
-            if p.exists():
+                p = Path(__file__).resolve().parent / p
+            if IS_MAC:
+                set_dock_icon(str(p.with_suffix(".png")))
+            elif p.exists():
                 self.root.iconbitmap(default=str(p))
         except Exception:
             pass
@@ -2402,7 +2628,7 @@ class Overlay:
         if IS_MAC:
             # Nothing to stamp, but the same moments (every show/restore) are when Tk
             # re-applies its own window style — so re-assert ours: frameless, on every
-            # Space, beside full-screen apps. Needed with or without a status item.
+            # Space, beside full-screen apps. Needed with or without a Dock tile.
             configure_window()
             return
         if not TASKBAR_BUTTON:
@@ -2416,14 +2642,16 @@ class Overlay:
             # NO Start Menu shortcut (a locked-down box where the shortcut builder is blocked).
             # Re-stamped on EVERY call: toggling overrideredirect / a withdraw→deiconify recreates
             # the top-level HWND, so it must be re-applied to whatever handle is current.
+            # The relaunch icon stays Clawd under every agent: the taskbar reads it once, when
+            # the button is made, and takes a shortcut's or pin's icon over it anyway.
             set_window_app_id(hwnd, script_path=os.path.abspath(__file__))
             style = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             new = (style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
             if new != style:
                 _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new)
-            # Belt-and-suspenders for the RUNNING button: stamp the Clawd icon straight onto the
-            # window (WM_SETICON) so it's right even when no shortcut / relaunch icon resolves.
-            set_window_icon(hwnd)
+            # The window's own icon (WM_SETICON) is the live agent's: Alt-Tab shows it, and so
+            # does the button when no shortcut / relaunch icon resolves.
+            set_window_icon(hwnd, self._app_icon())
         except Exception:
             pass
 
@@ -2433,12 +2661,8 @@ class Overlay:
         (re)evaluates taskbar membership when a window is shown). The brief hide/show is a
         one-shot at launch, not on the streaming path."""
         if IS_MAC:
-            # The taskbar button's stand-in is a menu-bar icon: the overlay runs as an
-            # accessory app (the only kind allowed over full-screen apps), which has no
-            # Dock tile to click. It asks for the same thing the hotkey does.
+            # The Dock tile is the taskbar button (set_app_user_model_id); nothing to install.
             self._set_taskbar_button()
-            if TASKBAR_BUTTON:
-                install_status_item(self._hotkey_fired, tooltip="Claude Overlay")
             return
         if not TASKBAR_BUTTON:
             return
@@ -2667,15 +2891,15 @@ class Overlay:
         self._paint_pin()
         self._show_pin()
         self._build_provider_switch(bar)
-        self._last_switch_compact = None
+        self._last_switch_tight = None
         bar.bind("<Configure>", self._on_titlebar_configure, add="+")
         self._update_title_hint()
 
     def _on_titlebar_configure(self, _e=None):
         avail = self._layout_width(getattr(self, "titlebar", None))
-        key = (1 < avail < self.px(480), 1 < avail < self.px(405))
-        if key != getattr(self, "_last_switch_compact", None):
-            self._last_switch_compact = key
+        tight = 1 < avail < self.px(405)
+        if tight != getattr(self, "_last_switch_tight", None):
+            self._last_switch_tight = tight
             self._sync_title_lbl_visibility(avail)
             self._paint_provider_switch()
         self._update_title_hint()
@@ -2823,6 +3047,7 @@ class Overlay:
         self._jump = None
         self._jump_shown = False
         self._jump_unread_drawn = None
+        self._jump_hid = False         # hidden since the last repaint (see _sb_set)
         self.scrollbar = tk.Canvas(wrap, width=self._sb_w, bg=T["bg"], highlightthickness=0,
                                    cursor="arrow", takefocus=0)
         # inset by the resize-edge thickness (px 6) so the right-edge resize strip (which is
@@ -2916,6 +3141,23 @@ class Overlay:
             self._sb_first, self._sb_last = 0.0, 1.0
         self._sb_redraw()
         self._update_jump()      # the view moved -> the jump pill may need to appear/disappear
+        # macOS: Tk paints every widget of a window into one shared bitmap, and a Text moves
+        # its lines by copying its own pixels, so it copies the jump pill floating over it too
+        # and never repaints the copies: the pill's old positions pile up as stripes, one per
+        # wheel step. Repaint the whole Text on every view change while the pill is up, and
+        # once more after it goes away (the last step, or a click on it, hides it before Tk
+        # draws that step). Windows and X11 give each widget its own window, so their copy
+        # never includes a sibling. The Expose does not call yscrollcommand again.
+        if IS_MAC and (self._jump_shown or self._jump_hid):
+            self._repaint_chat()
+
+    def _repaint_chat(self):
+        try:
+            self.chat.event_generate("<Expose>", x=0, y=0, width=self.chat.winfo_width(),
+                                     height=self.chat.winfo_height())
+            self._jump_hid = False
+        except Exception:
+            pass
 
     def _sb_geom(self):
         """Return (height, thumb_top_px, thumb_bottom_px) honouring a minimum thumb size, or
@@ -3046,6 +3288,7 @@ class Overlay:
                              x=-(self._sb_w + self.px(14)), y=-self.px(10))
             elif self._jump_shown:
                 cv.place_forget()
+                self._jump_hid = True
         except Exception:
             pass
         self._jump_shown = want
@@ -3079,6 +3322,8 @@ class Overlay:
         if IS_MAC:
             self.entry.bind("<Command-v>", self._on_paste)
             self.entry.bind("<Command-V>", self._on_paste)
+            # and the <<Paste>> _mac_chord_by_letter fires for a ⌘V Tk could not name
+            self.entry.bind("<<Paste>>", self._on_paste)
         self.entry.bind("<FocusIn>", self._ph_out)
         self.entry.bind("<FocusOut>", self._ph_in)
         self.entry.bind("<FocusIn>", lambda e: self._set_entry_focus(True), add="+")
@@ -3109,6 +3354,10 @@ class Overlay:
         self._paint_screen_toggle()
         self._chip(st, "Compact", self.compact_now)
         self._chip(st, "Clear", self.reset)
+        # The Window-only / Shareable / Read-only toggles used to sit inline here, which
+        # crowded the bar. They now live behind a single ⚙ settings menu (see _gear_menu).
+        # The gear turns the accent color while Read-only is ON, so that safety state stays
+        # visible at a glance without opening the menu.
         self.gear = tk.Label(st, text=self.gear_glyph, bg=T["bg"], font=self.f_icon, cursor="hand2",
                              padx=self.px(UI_SPACE_XS))
         self.gear.pack(side="left", padx=(self.px(UI_SPACE_SM), self.px(2)), pady=pad)
@@ -3116,6 +3365,33 @@ class Overlay:
         self.gear.bind("<Enter>", lambda e: self.gear.configure(fg=T["accent"]))
         self.gear.bind("<Leave>", lambda e: self._paint_gear())
         self._paint_gear()
+        # A bare 📎 used to sit here, with a text label beside it counting what was queued.
+        # Both are gone. The glyph said nothing about what it did — a paperclip next to a
+        # gear, in a row of words, reads as decoration — and 📎 is not in Segoe Fluent Icons
+        # anyway, so f_icon fell through to the colour emoji and it didn't even match the
+        # monochrome gear next to it. Attaching is now a NAMED row in the ⚙ menu
+        # (_gear_items), and what is queued gets a resident readout of its own above the
+        # input box (_refresh_attach), where the files can be read and dropped one at a time
+        # instead of being a single count that cleared everything on click.
+        #
+        # Mode chips sit after the ⚙, last on the left-packed run. They no longer need a
+        # `before=` anchor in _paint_modes: with the two attachment widgets gone the gear IS
+        # the end of that run, so a plain side="left" lands them in the same place.
+        # One chip per setting that is NOT at its quiet default, so the strip is empty on a
+        # stock overlay and anything visible means "this one is behaving differently" — the
+        # reason the old always-on inline toggles were removed was that they crowded the bar
+        # even when they had nothing to say. The ⚙ menu still spells all three out with
+        # checkmarks; clicking a chip opens it.
+        # The chips live in a container packed ONCE, right after the gear. They used to
+        # be packed straight onto the bar with `before=self.attach_lbl`, which is what
+        # gave them their slot; with that label deleted, a plain side="left" put them
+        # visually in the same place but LAST in the packing order — behind the
+        # right-packed grip. pack allocates from the cavity in packing order, so on a
+        # narrow bar that starves the CHIPS and keeps the resize grip, and a dropped chip
+        # reports its mode as OFF. Read-only is the safety state; it must not be the thing
+        # that vanishes. A container can't be given `before=self.grip` either, since the
+        # grip does not exist until after the first _paint_modes() call below — so it is
+        # packed here, in place, and never repacked again.
         self.mode_frame = tk.Frame(st, bg=T["bg"])
         self.mode_frame.pack(side="left", pady=pad)
         self.mode_lbls = {}
@@ -3123,6 +3399,8 @@ class Overlay:
             lbl = tk.Label(self.mode_frame, bg=T["bg"], font=self.f_small, cursor="hand2")
             lbl.bind("<Button-1>", self._gear_menu)
             self.mode_lbls[key] = lbl
+        # Resizing changes whether the spelled-out chips still fit, so re-decide on every
+        # layout pass. add="+" leaves any other <Configure> handler on the bar intact.
         st.bind("<Configure>", self._paint_modes, add="+")
         self._paint_modes()
         self.grip = tk.Label(st, text="◢", bg=T["bg"], fg=T["faint"], font=self.f_small,
@@ -3141,10 +3419,16 @@ class Overlay:
                                    font=self.f_small, anchor="w", cursor="hand2")
         self.statusline.pack(side="left", padx=(self.px(UI_SPACE_LG), 0), pady=(0, bot))
         self.statusline.bind("<Button-1>", self._model_menu)
+        # Effort gets its own click target right after the model — together they read as
+        # "what is answering me, and how hard is it thinking". One click shows the level,
+        # one more changes it (same popup pattern as the model switcher).
         self.effort_lbl = tk.Label(sl, text="", bg=T["bg"], fg=T["faint"],
                                    font=self.f_small, anchor="w", cursor="hand2")
         self.effort_lbl.pack(side="left", padx=(gap, 0), pady=(0, bot))
         self.effort_lbl.bind("<Button-1>", self._effort_menu)
+        # The context gauge is its OWN label so it can go amber/red on its own: recolouring one
+        # line to warn about one number would have dragged the model name and version with it.
+        # It also keeps the model menu's click target on the model, where it belongs.
         self.ctx_lbl = tk.Label(sl, text="", bg=T["bg"], fg=T["faint"],
                                 font=self.f_small, anchor="w")
         self.ctx_lbl.pack(side="left", padx=(gap, 0), pady=(0, bot))
@@ -3308,8 +3592,60 @@ class Overlay:
     #   * the brain returns a delay with each pose, so a standing Clawd is one sleeping
     #     after() and no work at all until the next blink, seconds away.
     def _pet_supported(self):
-        """Only the stock floating Clawd can be animated: orbpet redraws that one artwork."""
+        """Only the stock floating icon can be animated: orbpet draws Clawd and the other
+        agents' logos, not artwork named in config.py."""
         return bool(ORB_FLOAT and ORB_IMAGE and Path(ORB_IMAGE).name == ORB_PET_IMAGE)
+
+    def _orb_kind(self):
+        """Whose icon the collapsed orb is: the live agent's, while the stock artwork is in
+        use. Custom artwork from config.py is shown for every agent."""
+        return self.provider if self.provider in orbpet.SPRITES and self._pet_supported() \
+            else "claude"
+
+    def _app_icon(self):
+        """The window (Alt-Tab) / Dock icon, as an .ico name: the live agent's, same rule."""
+        if APP_ICON and self._orb_kind() != "claude":
+            return str(Path(orbpet.SPRITES[self.provider]).with_suffix(".ico"))
+        return APP_ICON
+
+    def _orb_tk_image(self, img):
+        """A Tk image of a square orb picture. A PhotoImage is one image pixel per point,
+        which a Retina display blurs to twice its size; where Tk can (macOS, Tk 9) the
+        picture is drawn at _orb_px times the orb's size and handed to AppKit, which paints
+        it at the screen's own resolution. Returns the PhotoImage, or the image's name.
+        Callers keep what they get for good, per agent: Tk 9.0.4 does not give an AppKit
+        image's memory back when it is deleted, so none ever is."""
+        s = self.orb_size
+        if self._orb_px > 1:
+            import tempfile
+            try:
+                name = f"orb_ns{self._orb_ns + 1}"
+                with tempfile.TemporaryDirectory() as d:    # AppKit reads the file at once
+                    path = os.path.join(d, "orb.png")
+                    img.save(path)
+                    self.root.tk.call("image", "create", "nsimage", name, "-source", path,
+                                      "-as", "file", "-width", s, "-height", s)
+                self._orb_ns += 1
+                return name
+            except Exception:                               # no temp folder, an odd Tk: 1x
+                img = img.resize((s, s), Image.LANCZOS)
+        return ImageTk.PhotoImage(img)
+
+    def _orb_restyle(self):
+        """The agent changed: show its icon. Images already made for an agent are kept (see
+        _orb_tk_image); the frames are drawn again, which takes the render thread a moment."""
+        with self._pet_lock:
+            self._pet_frames = None
+        self._orb_image(self.orb_size, False)                # made once per agent, then cached
+        self._orb_mask = self._orb_masks.get(self._orb_kind())   # none for the sphere fallback
+        self._apply_app_icon()
+        self._set_taskbar_button()         # re-stamps the running window's icon (Windows)
+        if not self.expanded:
+            self._pet_pose, self._pet_sil = orbpet.REST, None
+            self._draw_orb()
+            self._rebuild_collapsed_mask()
+            self._pet_start()
+            self.root.after(10, self._apply_region)
 
     def _pet_live(self):
         """Is the pet what the collapsed orb should be showing right now?"""
@@ -3321,25 +3657,28 @@ class Overlay:
         if self._pet_frames is not None or self._pet_rendering or not self._pet_supported():
             return
         self._pet_rendering = True
-        size = self.orb_size
+        size, kind = self.orb_size * self._orb_px, self._orb_kind()
 
         def work():
             try:
-                frames = orbpet.render_all(size, ORB_IMAGE_MARGIN)
+                frames = orbpet.render_all(size, ORB_IMAGE_MARGIN, kind=kind)
             except Exception:
                 frames = {}               # falsy → the still icon stays; never retried
-            self._pet_frames = frames     # one assignment; the UI thread only ever reads it
+            with self._pet_lock:          # against _orb_restyle dropping them mid-publish
+                if kind == self._orb_kind():  # else the agent changed: the tick re-prepares
+                    self._pet_frames = frames
             self._pet_rendering = False
 
         threading.Thread(target=work, name="orb-pet-render", daemon=True).start()
 
     def _pet_photo(self, pose):
-        photo = self._pet_photos.get(pose)
+        key = (self._orb_kind(), pose)
+        photo = self._pet_photos.get(key)
         if photo is None:
             img = (self._pet_frames or {}).get(pose)
             if img is None:
                 return None
-            photo = self._pet_photos[pose] = ImageTk.PhotoImage(img)
+            photo = self._pet_photos[key] = self._orb_tk_image(img)
         return photo
 
     def _pet_start(self):
@@ -3376,6 +3715,7 @@ class Overlay:
             return
         if not self._pet_frames:
             if self._pet_frames is None:              # still rendering: look again shortly
+                self._pet_prepare()                   # (a no-op unless a switch dropped them)
                 self._pet_after = self.root.after(120, self._pet_tick)
             return                                    # {} = rendering failed; stay still
         if not self.visible:                          # hidden by the hotkey: just idle
@@ -3405,7 +3745,8 @@ class Overlay:
         photo = self._pet_photo(pose)
         if photo is None:
             return
-        sil = orbpet.silhouette_key(pose)
+        kind = self._orb_kind()
+        sil = (kind, orbpet.silhouette_key(pose, kind))   # kind: _pet_rgns outlives a switch
         grow = sil != self._pet_sil
         self._pet_pose = pose
         if grow:
@@ -3474,7 +3815,8 @@ class Overlay:
         master = self._pet_rgns.get(self._pet_sil)
         if master is None:
             img = self._pet_frames.get(self._pet_pose)
-            master = self._build_alpha_region(img.split()[3]) if img is not None else None
+            master = self._build_alpha_region(img.split()[3], scale=img.width // self.orb_size) \
+                if img is not None else None
             if not master:
                 return None
             self._pet_rgns[self._pet_sil] = master
@@ -3509,9 +3851,9 @@ class Overlay:
         if self.orb_pet:
             self._pet_prepare()                       # ready by the time the — is clicked
             self._pet_start()
-            self.add_sys("🦀 Animated icon on — collapse the overlay and Clawd keeps you company."
+            self.add_sys("Animated icon on — collapse the overlay and the icon keeps you company."
                          if self._pet_supported() else
-                         "Animated icon is on, but it only animates the stock Clawd icon "
+                         "Animated icon is on, but it only animates the stock icons "
                          "(ORB_IMAGE / ORB_FLOAT were changed in config.py).")
         else:
             self._pet_stop()
@@ -3568,8 +3910,21 @@ class Overlay:
         Supersampled ×4 + LANCZOS for crisp edges at any DPI. Returns a PhotoImage,
         or None if the file is missing/unreadable (caller falls back to the sphere)."""
         import math
+        from PIL import ImageEnhance
+        kind = self._orb_kind()
+        if kind != "claude":                # a logo: its still icon IS the pet's rest pose
+            try:
+                out = orbpet.render_all(s * self._orb_px, ORB_IMAGE_MARGIN, [orbpet.REST],
+                                        kind)[orbpet.REST]
+            except Exception:
+                return None
+            if hover:
+                out = ImageEnhance.Brightness(out).enhance(1.08)
+            # _orb_px times the window's size, like `out`
+            self._orb_mask = self._orb_masks[kind] = out.split()[3]
+            self._orb_mask_size = (s, s)
+            return self._orb_tk_image(out)
         try:
-            from PIL import ImageEnhance
             p = Path(ORB_IMAGE)
             if not p.is_absolute():
                 p = Path(__file__).resolve().parent / p
@@ -3608,11 +3963,12 @@ class Overlay:
 
         canvas = Image.new("RGBA", (n, n), (0, 0, 0, 0))
         canvas.alpha_composite(art, ((n - nw) // 2, (n - nh) // 2))
-        out = canvas.resize((s, s), Image.LANCZOS)
-        # Stash the alpha at window size so _apply_region can clip the window to the sprite.
-        self._orb_mask = out.split()[3]
+        out = canvas.resize((s * self._orb_px, s * self._orb_px), Image.LANCZOS)
+        # Stash the alpha (_orb_px times the window's size, like `out`) so _apply_region can
+        # clip the window to the sprite.
+        self._orb_mask = self._orb_masks[kind] = out.split()[3]
         self._orb_mask_size = (s, s)
-        return ImageTk.PhotoImage(out)
+        return self._orb_tk_image(out)
 
     def _orb_image(self, s, hover):
         """Render a glossy terracotta sphere: off-centre radial gradient (volume),
@@ -3620,7 +3976,7 @@ class Overlay:
         (bevel), then the cream Claude spark with a faint drop shadow. Supersampled
         ×4 then LANCZOS-downscaled for crisp edges at any DPI. Cached per (size,hover)."""
         import math
-        key = (s, hover)
+        key = (self._orb_kind(), s, hover)
         if key in self._orb_imgs:
             return self._orb_imgs[key]
 
@@ -4047,6 +4403,8 @@ class Overlay:
         c.itemconfigure(self.entry_win, width=max(self.px(40), bx - rad - self.px(UI_SPACE_SM) - ex1),
                         height=eh)
         c.delete("send")
+        # Pillow-rendered (supersampled, anti-aliased) button — Tk's create_oval is aliased
+        # and looked low-res. Centred PhotoImage; state (idle/hover/busy) swaps the cached image.
         self._send_d = 2 * rad
         self._send_item = c.create_image(bx, by, image=self._send_img(self._send_d, self._send_state()),
                                          tags=("send",))
@@ -4689,6 +5047,10 @@ class Overlay:
         self._zoomables = live
         self._jump_unread_drawn = None      # font scaled -> the pill must be re-measured
         self._update_jump()
+        # Re-fitted embeds can shift the lines under the pill without moving the top of the
+        # view enough for Tk to call yscrollcommand (see _sb_set).
+        if IS_MAC and self._jump_shown:
+            self._repaint_chat()
 
     def _on_chat_configure(self, e):
         """The chat's embedded canvases (user bubbles, tables) are sized to the chat width when
@@ -4741,7 +5103,8 @@ class Overlay:
                     rgn = self._build_alpha_region(cm)
                 if rgn is None and ORB_FLOAT and getattr(self, "_orb_mask", None) is not None \
                         and self._orb_mask_size == (w, h):
-                    rgn = self._build_alpha_region(self._orb_mask)   # float as the raw sprite
+                    rgn = self._build_alpha_region(                  # float as the raw sprite
+                        self._orb_mask, scale=self._orb_mask.width // w)
                 if not rgn:
                     rgn = _gdi32.CreateEllipticRgn(0, 0, w + 1, h + 1)   # circular orb fallback
             # On success Windows owns the region handle; on failure WE still own it and must
@@ -4753,13 +5116,15 @@ class Overlay:
         except Exception:
             pass
 
-    def _build_alpha_region(self, mask, thr=None):
+    def _build_alpha_region(self, mask, thr=None, scale=1):
         """Build a Win32 region matching an alpha mask's opaque silhouette: one rect per
         horizontal run of pixels at/above the threshold, OR-ed together. Lets the collapsed
         window float as the raw pixel sprite (hard binary edge — ideal for pixel art).
-        Returns an HRGN owned by the caller, or None on failure."""
+        `scale`: mask pixels per window unit (2 for a Retina-sized mask on macOS, whose
+        regions take half points). Returns an HRGN owned by the caller, or None on failure."""
         try:
             thr = ORB_ALPHA_THRESHOLD if thr is None else thr
+            c = (lambda v: v) if scale <= 1 else (lambda v: v / scale)
             w, h = mask.size
             px = mask.load()
             full = _gdi32.CreateRectRgn(0, 0, 0, 0)
@@ -4776,7 +5141,7 @@ class Overlay:
                         x0 = x
                         while x < w and px[x, y] >= thr:
                             x += 1
-                        _gdi32.SetRectRgn(tmp, x0, y, x, y + 1)
+                        _gdi32.SetRectRgn(tmp, c(x0), c(y), c(x), c(y + 1))
                         _gdi32.CombineRgn(full, full, tmp, 2)   # RGN_OR
                     else:
                         x += 1
@@ -4813,6 +5178,10 @@ class Overlay:
             x_orb = (W - s) // 2
             mask = Image.new("L", (W, H), 0)
             om = getattr(self, "_orb_mask", None)
+            # shortcut: a still orb with a name or badge is clipped at 1x on a Retina Mac (the
+            # animated one is not: _pet_region); build this mask at _orb_px if that shows.
+            if om is not None and om.size != (s, s) and self._orb_mask_size == (s, s):
+                om = om.resize((s, s), Image.LANCZOS)
             if ORB_FLOAT and om is not None and om.size == (s, s):
                 mask.paste(om, (x_orb, 0))                       # the raw sprite silhouette
             else:
@@ -4856,10 +5225,48 @@ class Overlay:
         if (self._turn_raw or "").strip():
             self._set_task_badge(True)
 
+    def _mac_chord_by_letter(self, e):
+        """Last stop (bind_all) for a ⌘ chord: under Zhuyin & co. Tk names the key "??"
+        (see _chord_letter), so no <Command-v> or Text <<Paste>>/<<Copy>>/… binding fired.
+        Fire the edit its letter stands for; re-sending the key would only be named "??"
+        again."""
+        if self._mac_zoom_by_char(e):
+            return "break"
+        k = _chord_letter(e)
+        # Latin layout: Tk's own bindings had their turn. ⇧/⌃/⌥ (0x1/0x4/0x10) held: not these.
+        if k == e.keysym.lower() or e.state & 0x15:
+            return
+        ev = _MAC_CHORD_EVENTS.get(k)
+        if ev:
+            try:
+                e.widget.event_generate(ev)
+            except Exception:
+                pass
+
+    def _mac_zoom_by_char(self, e):
+        """⌘−/⌘0/⌘= by the character typed: under Zhuyin & co. Tk names ⌘− and ⌘0 "??",
+        so <Command-minus>/<Command-0> never fire. A key Tk does name (a Latin layout) is
+        left to those bindings. "break" when it zoomed."""
+        name, step = _MAC_ZOOM_KEYS.get(getattr(e, "char", ""), (None, None))
+        if IS_MAC and name and e.keysym != name and e.state & 0x8 and not e.state & 0x15:
+            return self._zoom_evt(step)
+
     # ── chat rendering (main thread only) ──
     def _readonly_keys(self, e):
-        if (e.state & 0x4) and e.keysym.lower() in ("c", "a"):
-            return
+        # Copy and select-all must reach Text's own <<Copy>>/<<SelectAll>> bindings. Those fire
+        # on Control on Windows but on Command on macOS, which Tk reports as Mod1 (0x8); with
+        # Control alone, ⌘C/⌘A fell through to the "break" below and a highlighted reply could
+        # not be copied on a Mac. Mod1 is not tested off the Mac, where 0x8 means NumLock.
+        mods = 0x4 | 0x8 if IS_MAC else 0x4
+        k = _chord_letter(e) if e.state & mods else ""
+        if k in ("c", "a"):
+            if k == e.keysym.lower():
+                return
+            # Non-Latin layout (see _chord_letter): no Text binding recognises the key, so fire it.
+            self.chat.event_generate("<<Copy>>" if k == "c" else "<<SelectAll>>")
+            return "break"
+        if self._mac_zoom_by_char(e):    # the chat's own zoom bindings missed it, same reason
+            return "break"
         if e.keysym in ("Up", "Down", "Left", "Right", "Prior", "Next", "Home", "End"):
             self.root.after_idle(self._sync_follow)   # keyboard scrolling is a user gesture too
             return
@@ -5111,12 +5518,14 @@ class Overlay:
         c.bind("<ButtonRelease-1>", on_release)
         c.bind("<Control-c>", on_ctrl_c)
         c.bind("<Control-C>", on_ctrl_c)
+        def on_cmd_key(e):   # by letter, not keysym: ⌘C's keysym is "??" under Zhuyin (_chord_letter)
+            return on_ctrl_c() if _chord_letter(e) == "c" else None
+
         if IS_MAC:
-            c.bind("<Command-c>", on_ctrl_c)
-            c.bind("<Command-C>", on_ctrl_c)
+            c.bind("<Command-Key>", on_cmd_key)
         # Exposed for the same reason as _copy_btn's: Tk drops a synthesised <Button-1> on a
         # withdrawn widget and the suite runs withdrawn, so a test must call the handlers itself.
-        c._on_click, c._on_ctrl_c = on_click, on_ctrl_c
+        c._on_click, c._on_ctrl_c, c._on_cmd_key = on_click, on_ctrl_c, on_cmd_key
         c._select_chars, c._sel_text = select_chars, sel_text
         c._on_press, c._on_motion, c._on_release = on_press, on_motion, on_release
         c.bind("<MouseWheel>", self._fwd_wheel)   # embedded widget must not swallow the scroll
@@ -5151,11 +5560,7 @@ class Overlay:
             self._claude_header = True
 
     def _header_text(self):
-        if self.provider == "codex":
-            return "\n>_ Codex\n"
-        if self.provider == "agy":
-            return "\n◈ AntiGravity\n"
-        return "\n✦ Claude\n"
+        return {"codex": "\n>_ Codex\n", "agy": "\n▲ AGY\n"}.get(self.provider, "\n✦ Claude\n")
 
     def add_think(self, text):
         # Stream extended-thinking tokens as a muted block under the Claude header, before
@@ -5164,10 +5569,8 @@ class Overlay:
         self._md_finalize()              # seal any answer text before a (re-opened) thinking block
         self._ensure_header()
         if not self._thinking_active:
-            lbl = ("\n◌ thinking\n" if self.provider == "codex"
-                   else "\n◇ thinking\n" if self.provider == "agy"
-                   else "\n✻ thinking\n")
-            self._ins(lbl, "think_label")
+            self._ins("\n◌ thinking\n" if _is_alt(self.provider) else "\n✻ thinking\n",
+                      "think_label")
             self._thinking_active = True
         self._ins(text, "think")
 
@@ -5820,10 +6223,12 @@ class Overlay:
         window that sits on top of whatever you were doing."""
         if getattr(self, "_sessions_loading", False):
             return
-        if self.provider == "codex":
-            # app-server lists them (thread/list); the answer comes back as "codex_sessions".
+        if _is_alt(self.provider):
+            # The agent lists them itself (Codex: thread/list, AGY: session/list); the answer
+            # comes back as "codex_sessions" / "agy_sessions".
             self._sessions_loading = True
-            self.add_sys("\U0001f5c2  Looking through your past Codex conversations…")
+            self.add_sys(f"\U0001f5c2  Looking through your past {self._provider_name()} "
+                         "conversations…")
             self.worker.list_sessions()
             return
         self._sessions_loading = True
@@ -5973,8 +6378,9 @@ class Overlay:
             sub = session.subtitle
             c.create_text(x, pad + self.px(16), anchor="nw", font=f_s, fill=T["faint"],
                           text=_fit(f"{meta}   {sub}" if sub else meta, f_s, right - x))
-            c.create_text(full - pad, st["h"] / 2, text="✕", anchor="e", font=f_t,
-                          fill=T["faint"], tags="del")
+            if getattr(store, "can_delete", True):      # AGY's sessions can't be deleted
+                c.create_text(full - pad, st["h"] / 2, text="✕", anchor="e", font=f_t,
+                              fill=T["faint"], tags="del")
 
         def _fit(text, font, width):
             text = text or ""
@@ -6045,7 +6451,7 @@ class Overlay:
         shown.add(cli)
         self._cli_update_shown = True
         inst, latest = info.get("installed", "?"), info.get("latest", "?")
-        name = "Codex" if cli == "codex" else "Claude"
+        name = self._provider_name(cli)
         self.add_sys(f"🔔 Your {name} CLI is out of date (v{inst} → v{latest}). The overlay is "
                      "current, but the CLI it drives isn't — and the newest models need the "
                      "latest CLI. Update it in one click:")
@@ -6135,8 +6541,9 @@ class Overlay:
         return c
 
     def _cli_update_btn(self, latest, cli="claude"):
-        """The 'your CLI is behind' button: runs `npm install -g @anthropic-ai/claude-code@latest`
-        (cliupdate.run_update) off the UI thread, then offers a restart so the newest models load.
+        """The 'your CLI is behind' button: runs `npm install -g @anthropic-ai/claude-code@latest`,
+        or `claude update` for a CLI npm didn't install (cliupdate.run_update), off the UI
+        thread, then offers a restart so the newest models load.
         Imported inside the worker so a broken/absent cliupdate can't cost us the button.
 
         A click claims the one CLI update that may run at a time (_begin_cli_update, on this
@@ -6156,7 +6563,7 @@ class Overlay:
         def work():
             from cliupdate import run_update
             if not self._wait_cli_released():
-                name = "Codex" if cli == "codex" else "Claude"
+                name = self._provider_name(cli)
                 return (False, f"{name} didn't stop in time, so the update wasn't started")
             return run_update(cli=cli)
         return self._one_click_update_btn(
@@ -6190,6 +6597,15 @@ class Overlay:
                 self.add_err(f"Codex CLI update didn't complete — {msg}. You can also update "
                              "from a terminal:  npm install -g @openai/codex@latest  (close the "
                              "Codex app first if it's open).")
+        elif cli == "agy":
+            if ok:
+                self.add_sys(f"✅ AGY CLI updated to v{msg}"
+                             + (" — AGY has restarted on it and kept your conversation."
+                                if resumed else "."))
+            else:
+                self.add_err(f"AGY CLI update didn't complete — {msg}. You can also "
+                             "update from a terminal:  agy update  (close other agy windows "
+                             "first).")
         elif ok and resumed:
             self.add_sys(f"✅ Claude CLI updated to v{msg} — Claude has restarted on it and kept "
                          "your conversation. The button above restarts the whole overlay too, "
@@ -6199,7 +6615,7 @@ class Overlay:
                          "overlay now and load the newest models (or restart it yourself later).")
         else:
             self.add_err(f"CLI update didn't complete — {msg}. You can also update from a terminal: "
-                         " npm install -g @anthropic-ai/claude-code@latest")
+                         " claude update")
         self._cli_auto_next()                    # an automatic one may be waiting its turn
 
     # ── one CLI update at a time: the claim, the pause, the release ──────────────────────
@@ -6226,7 +6642,7 @@ class Overlay:
         self._cli_op = cli
         self._paused_worker = None
         if live:
-            self._pause_live_worker(f"updating the {'Codex' if cli == 'codex' else 'Claude'} CLI…")
+            self._pause_live_worker(f"updating the {self._provider_name(cli)} CLI…")
         return "ok"
 
     def _wait_cli_released(self):
@@ -6295,8 +6711,8 @@ class Overlay:
         self._discard_pending = False
         self.worker = self._make_worker("plan" if self.read_only else self._full_mode)
         self.worker.start()
-        if self._session_id and not cleared:
-            self.worker.resume(self._session_id)
+        if self._session_id and not cleared and self._has_turns:   # an empty one is the
+            self.worker.resume(self._session_id)                   # same as a fresh one
         if self._chosen_model:
             # A new worker starts on the configured model; the one picked from the menu this
             # session comes back (queued behind the resume, so it applies to that session).
@@ -6311,7 +6727,7 @@ class Overlay:
     def _auto_update_cli(self, info):
         """A CLI the launch check found behind, and that npm installed: update it without a
         click. Lined up and run one at a time (see _begin_cli_update) by _cli_auto_next."""
-        if not isinstance(info, dict) or info.get("cli") not in ("claude", "codex"):
+        if not isinstance(info, dict) or info.get("cli") not in dict(PROVIDERS):
             return
         q = self.__dict__.setdefault("_cli_auto_queue", [])
         if any(i.get("cli") == info["cli"] for i in q):
@@ -6339,7 +6755,7 @@ class Overlay:
         if why != "ok":
             return
         q.pop(0)
-        name = "Codex" if cli == "codex" else "Claude"
+        name = self._provider_name(cli)
         live = cli == self.provider
         self.add_sys(f"⬆ Updating the {name} CLI v{info.get('installed', '?')} → "
                      f"v{info.get('latest', '?')} on its own — a new version is out (≈1 min)."
@@ -6368,7 +6784,7 @@ class Overlay:
         except Exception:
             self._cli_auto_next()
             return
-        name = "Codex" if cli == "codex" else "Claude"
+        name = self._provider_name(cli)
         if ok:
             self.add_sys(f"✅ {name} CLI updated to v{msg}"
                          + (f" — {name} has restarted on it and kept your conversation."
@@ -6615,14 +7031,11 @@ class Overlay:
         # limit, max turns) but flatly wrong for an authentication failure: that one repeats
         # forever, so promising otherwise sends the user off writing messages that can't be
         # delivered. Say what actually fixes it instead.
-        if self.provider == "codex" and (authstate.is_auth_error_text(detail)
-                                         or "authentication" in str(subtype or "")):
-            return (f"Last turn ended with an error ({reason}). Codex's login is no longer "
-                    "valid — sign in again in a terminal:  codex login")
-        if self.provider == "agy" and ("authentication" in str(subtype or "")
-                                       or "not signed in" in str(detail or "").lower()):
-            return (f"Last turn ended with an error ({reason}). AntiGravity isn't signed in — "
-                    "sign in again in a terminal:  agy login")
+        if _is_alt(self.provider) and (authstate.is_auth_error_text(detail)
+                                       or "authentication" in str(subtype or "")):
+            fix = "agy login" if self.provider == "agy" else "codex login"
+            return (f"Last turn ended with an error ({reason}). {self._provider_name()}'s "
+                    f"login is no longer valid — sign in again in a terminal:  {fix}")
         if authstate.is_auth_error_text(detail) or authstate.is_auth_error_text(subtype):
             return (f"Last turn ended with an error ({reason}). The Claude CLI's login is no "
                     f"longer valid, so further messages will fail too — sign in again in a "
@@ -6684,8 +7097,8 @@ class Overlay:
         than only when the user sends and loses a message. Cheap: one stat(), plus a ~1KB
         JSON read only when the file changed. Recovery is announced too — after signing in
         elsewhere, the user shouldn't have to guess whether the overlay noticed."""
-        if self.provider in ("codex", "agy"):
-            return                       # Codex & AntiGravity logins are polled by their workers
+        if _is_alt(self.provider):
+            return                       # polled by its own worker ("codex_auth" / "agy_auth")
         if now - self._auth_checked < AUTH_CHECK_INTERVAL:
             return
         self._auth_checked = now
@@ -6713,18 +7126,19 @@ class Overlay:
         cached flag, so a death that happened seconds ago is caught on this very send."""
         if not AUTH_GATE:
             return False
-        if self.provider == "codex":
+        if _is_alt(self.provider):
             if not self._auth_dead or not (self._entry_text() or self.auto_shot or self.pending_shot
                                            or self.pending_images or self.pending_docs):
                 return False
-            self.add_err("⚠ Codex is signed out — nothing was sent. Run  codex login  in a "
-                         "terminal; your message is still here.")
+            fix = "agy login" if self.provider == "agy" else "codex login"
+            self.add_err(f"⚠ {self._provider_name()} is signed out — nothing was sent. Run  "
+                         f"{fix}  in a terminal; your message is still here.")
             return True
         if self.provider == "agy":
             if not self._auth_dead or not (self._entry_text() or self.auto_shot or self.pending_shot
                                            or self.pending_images or self.pending_docs):
                 return False
-            self.add_err("⚠ AntiGravity is signed out — nothing was sent. Run  agy login  in a "
+            self.add_err("⚠ AGY is signed out — nothing was sent. Run  agy login  in a "
                          "terminal; your message is still here.")
             return True
         # Nothing to send anyway (empty box, no auto-shot, no attachments): stay quiet and let
@@ -7367,6 +7781,8 @@ class Overlay:
         time.sleep(0.15)
 
         def remap():
+            if not self.visible:   # the hotkey hid it meanwhile: leave it hidden
+                return
             self.root.deiconify()
             self.root.overrideredirect(True)
             self.root.geometry(geo)
@@ -7417,7 +7833,9 @@ class Overlay:
         # If the OS is excluding us from capture, the overlay is already invisible to
         # ImageGrab — no need to withdraw (which both flickers and freezes the UI for
         # the 0.15s settle). Only fall back to hiding if exclusion isn't active.
-        do_hide = hide and not self._capture_excluded
+        # Hidden already (hotkey, auto-hide): nothing to take away, and mapping it back after the
+        # shot would put it on screen with self.visible False.
+        do_hide = hide and self.visible and not self._capture_excluded
         mac_unhide = None
         if do_hide and IS_MAC:
             do_hide = False
@@ -7536,18 +7954,45 @@ class Overlay:
                              f"{self._codex_sandbox or 'its sandbox'}; {outside}. "
                              "Flip Read-only back on any time.")
         elif changed and self.provider == "agy":
-            if ro:
-                self.add_sys("🔒 Read-only: AntiGravity runs in plan mode — it can inspect "
-                             "your screen and files, but won't edit or run changes.")
-            else:
-                self.add_sys(f"⚡ Full access ({mode}): AntiGravity can edit files and run "
-                             "commands without prompting. Flip Read-only back on any time.")
+            # agyworker maps the lock onto agy's own modes: Read-only = agy's "default" mode
+            # with every permission request on a card; bypassPermissions = "auto" with the
+            # worker allowing what agy still asks; auto/default = cards for what agy asks.
+            self.add_sys(self._agy_mode_note(mode))
         elif changed and ro:
             self.add_sys("🔒 Read-only: Claude can see your screen, read files, and "
                          "answer — but won't edit anything or run commands.")
+        elif changed and mode == "auto":
+            self.add_sys("⚡ Full access (auto): Claude can now edit files and run commands "
+                         "without asking you; a separate safety model checks what needs "
+                         "permission before it runs. Flip Read-only back on any time.")
+        elif changed and mode in ("default", "acceptEdits"):
+            self.add_sys(f"⚡ Full access ({mode}): Claude can now edit files and run "
+                         "commands; a command that needs to run outside the sandbox asks "
+                         "you first. Flip Read-only back on any time.")
         elif changed:
             self.add_sys(f"⚡ Full access ({mode}): Claude can now edit files and run "
                          "commands without asking. Flip Read-only back on any time.")
+
+    def _agy_mode_note(self, mode):
+        """The chat line for AGY's permission state (see agyworker's mode mapping)."""
+        if mode == "plan":
+            # Measured against the real agy: in its "default" mode an edit outside the Temp
+            # folder and every command raise session/request_permission (the card); a write
+            # under %TEMP% is one of agy's own built-in grants and never asks.
+            return ("🔒 Read-only: AGY asks you before every file change and every command "
+                    "(an Allow / Deny card in the chat) — reading and answering need no "
+                    "approval. agy still lets itself write in your Temp folder, and your own "
+                    "agy settings' allow rules still apply.")
+        if mode == "bypassPermissions":
+            return ("⚡ Full access: AGY edits files and runs commands without asking. Flip "
+                    "Read-only back on any time.")
+        if mode == "auto":
+            return ("⚡ Full access (auto): AGY edits files and runs safe commands on its own "
+                    "and asks you (a card) before anything irreversible. Flip Read-only back "
+                    "on any time.")
+        return (f"⚡ Full access ({mode}): AGY asks you (a card) before "
+                + ("commands" if mode == "acceptEdits" else "file changes and commands")
+                + ". Flip Read-only back on any time.")
 
     def toggle_screen_share(self):
         """Flip whether the overlay is visible in screen shares (Teams/Zoom/OBS). The change
@@ -7587,20 +8032,16 @@ class Overlay:
         self._set_status("resetting…")
 
     def _own_compact_history(self):
-        """This agent's remembered compactions."""
-        if self.provider == "codex":
-            return _compact_history("codex_compact_runs")
-        if self.provider == "agy":
-            return _compact_history("agy_compact_runs")
+        """This agent's remembered compactions. Claude's call stays argument-free — the same
+        call it always was, which is also what the suite patches."""
+        if _is_alt(self.provider):
+            return _compact_history(f"{self.provider}_compact_runs")
         return _compact_history()
 
     def _session_key(self):
-        """Where the resumable conversation is remembered — one slot per agent."""
-        if self.provider == "codex":
-            return "codex_last_session"
-        if self.provider == "agy":
-            return "agy_last_session"
-        return "last_session"
+        """Where the resumable conversation is remembered — one slot per agent, since a
+        Claude session id means nothing to Codex or AGY, and vice versa."""
+        return f"{self.provider}_last_session" if _is_alt(self.provider) else "last_session"
 
     def _wipe_conversation(self, note):
         """Everything Clear forgets on the UI side — shared with fresh provider switches."""
@@ -7790,6 +8231,15 @@ class Overlay:
         else:
             self.toggle_collapse()
 
+    def _dock_reopen(self):
+        """A click on the Dock tile only ever shows: macOS has already brought the overlay
+        forward by then, so the hotkey's toggle would read that as "hide". It waits out a
+        screenshot, which has the window out of the picture on purpose."""
+        if getattr(self, "_capturing", False):
+            self.root.after(100, self._dock_reopen)
+        else:
+            self._show_window()
+
     def toggle_visible(self):
         # Hidden → always show. Visible → hide whenever the user can SEE the overlay, focused
         # or not. It is always-on-top, so while you work in another app it usually sits in
@@ -7819,6 +8269,11 @@ class Overlay:
         dialog). The title-bar pin holds it the same way. Anything that can't be checked counts
         as in use: hiding while someone reads is worse than hiding late."""
         if self.pinned or self.busy or getattr(self, "_compacting", False):
+            return True
+        # Withdrawn while still counted visible = a screenshot or the startup taskbar nudge has
+        # it out of the way and will map it back; hiding now would leave it up with visible False.
+        # (A Mac screenshot hides it without withdrawing, hence _capturing too.)
+        if getattr(self, "_capturing", False) or self.root.state() == "withdrawn":
             return True
         try:
             if self.root.winfo_containing(*self.root.winfo_pointerxy()) is not None:
@@ -7968,22 +8423,18 @@ class Overlay:
         self._paint_quota_ring()
 
     def _model_label(self):
-        """The statusline's model name: friendly display label for Codex and AntiGravity."""
-        if self.provider == "codex":
-            m = next((m for m in self._codex_models if m.get("id") == self._model), None)
-            return (m or {}).get("label") or self._model or "Codex"
-        if self.provider == "agy":
-            if self._model:
-                m = next((m for m in self._agy_models if m.get("id") == self._model), None)
-                if m:
-                    return m.get("family_label") or m.get("label") or self._model
-                fam = next((g for g in agyworker.group_model_families(self._agy_models)
-                            if g["family_id"] == self._model), None)
-                if fam:
-                    return fam["family_label"]
-                return self._model
-            return "AntiGravity"
+        """The statusline's model name: Codex models by their display name (GPT-6-Astra)
+        when the model list has it, everything else as the worker reported it."""
+        if _is_alt(self.provider):
+            m = next((m for m in self._alt_models() if m.get("id") == self._model), None)
+            return (m or {}).get("label") or self._model or self._provider_name()
         return self._model or "Claude"
+
+    def _alt_models(self):
+        """The live non-Claude agent's model list ([{id, label, efforts, …}])."""
+        if self.provider == "agy":            # until agy has answered: its last known list
+            return self._agy_models or agyextra.known_models()
+        return self._codex_models
 
     # ── the middle of the statusline ──
     def _ctx_text(self):
@@ -8193,7 +8644,7 @@ class Overlay:
         if self.provider == "codex":
             self._draw_prompt_pil(d, S)
         elif self.provider == "agy":
-            self._draw_agy_pil(d, S)
+            self._draw_lift_pil(d, S)
         else:
             self._draw_spark_pil(d, S)
         self._ring_photo = ImageTk.PhotoImage(im.resize((sz, sz), Image.LANCZOS))
@@ -8227,19 +8678,19 @@ class Overlay:
         for x, y in pts[::2] + [(cx + r * 0.25, bot), (cx + r * 1.05, bot)]:
             d.ellipse([x - w / 2, y - w / 2, x + w / 2, y + w / 2], fill=col)
 
-    def _draw_agy_pil(self, d, S):
-        """AntiGravity's mark at the centre of the rings: a sleek upward orbit/delta glyph."""
+    def _draw_lift_pil(self, d, S):
+        """AGY's mark at the centre of the rings: an upward chevron over a short bar — lift,
+        for anti-gravity — in AGY's teal. Same footprint and stroke as >_ ."""
         cx = cy = S / 2
-        r, w = S * _SPARK_R, max(1, round(S * 2.1 / 32))
+        r, w = S * _SPARK_R, max(1, round(S * 2.2 / 32))
         col = T["accent"]
-        top = (cx, cy - r * 0.92)
-        bl = (cx - r * 0.85, cy + r * 0.72)
-        br = (cx + r * 0.85, cy + r * 0.72)
-        d.line([bl, top, br], fill=col, width=w, joint="curve")
-        d.ellipse([cx - w * 0.85, cy + r * 0.42 - w * 0.85,
-                   cx + w * 0.85, cy + r * 0.42 + w * 0.85], fill=col)
-        for x, y in (top, bl, br):
+        pts = [(cx - r * 0.95, cy + r * 0.2), (cx, cy - r * 0.75), (cx + r * 0.95, cy + r * 0.2)]
+        d.line(pts, fill=col, width=w, joint="curve")
+        bar = [(cx - r * 0.6, cy + r * 0.85), (cx + r * 0.6, cy + r * 0.85)]
+        d.line(bar, fill=col, width=w)
+        for x, y in pts[::2] + bar:
             d.ellipse([x - w / 2, y - w / 2, x + w / 2, y + w / 2], fill=col)
+
 
     def _usage_panel_text(self):
         """Everything about usage, in one aligned block, for the panel the mark opens."""
@@ -8252,20 +8703,15 @@ class Overlay:
             if key == "week":
                 label = _QUOTA_WINDOWS.get(wins[key].get("window"), label)
             rows.append((label, f"{u * 100:.0f}%", self._quota_resets_text(wins[key])))
-        if self.provider == "agy" and self._agy_pools:
-            active_key = agyworker._pool_key_for_model(self._model)
-            for pkey, pdata in self._agy_pools.items():
-                if pkey == active_key:
-                    continue
-                pw = (pdata or {}).get("windows") or {}
-                bits = []
-                for wk, short in (("five_hour", "5h"), ("seven_day", "wk")):
-                    u = (pw.get(wk) or {}).get("utilization")
-                    if isinstance(u, (int, float)) and not isinstance(u, bool):
-                        bits.append(f"{short} {round(u * 100)}%")
-                if bits:
-                    tag = "3p" if pkey == "claude_gpt" else "gem"
-                    rows.append((tag, " ".join(bits), ""))
+        if self.provider == "agy":             # the pool the model in use does NOT draw on
+            mine = agyextra.pool_for(self._model)
+            for pool, pw in ((self._quota_polled or {}).get("pools") or {}).items():
+                bits = [f"{short} {_quota_pct(pw[wk].get('utilization'))}%"
+                        for wk, short in (("five_hour", "5h"), ("seven_day", "week"))
+                        if _quota_pct((pw.get(wk) or {}).get("utilization")) is not None]
+                if pool != mine and bits:
+                    rows.append(("Claude/GPT" if pool == "claude_gpt" else "Gemini",
+                                 " ".join(bits), ""))
         if not rows:
             rows.append(("allowance", "—", "no reading yet"))
         p = self._ctx_pct
@@ -8300,8 +8746,9 @@ class Overlay:
                          "Hover the mark for the numbers.")
             return
         if self.provider == "agy":
-            self.add_sys("◔ The ring on ◈ is your AntiGravity allowance for the active model "
-                         "pool — inner arc is 5-hour, outer arc is weekly. Hover for all pools.")
+            self.add_sys("◔ The ring on the AGY mark is your AGY allowance for the model "
+                         "in use — the outer arc is the weekly limit agy reports. Hover "
+                         "the mark for the numbers.")
             return
         self.add_sys("◔ The ring on ✻ is your plan allowance — the inner arc is the 5-hour "
                      "window, the outer one is weekly. Hover the mark for the numbers.")
@@ -8740,12 +9187,9 @@ class Overlay:
             ms = m.get("duration_ms")
             if isinstance(ms, (int, float)) and ms > 0:
                 took = ms / 1000.0
-            if self.provider == "codex":
+            if _is_alt(self.provider):
                 _compact_history_add(m.get("pre_tokens") or self._compact_pre, took,
-                                     "codex_compact_runs")
-            elif self.provider == "agy":
-                _compact_history_add(m.get("pre_tokens") or self._compact_pre, took,
-                                     "agy_compact_runs")
+                                     f"{self.provider}_compact_runs")
             else:
                 _compact_history_add(m.get("pre_tokens") or self._compact_pre, took)
             final = self._format_compact_result(meta, took)
@@ -8798,13 +9242,13 @@ class Overlay:
         return f"✦ Compacted{el} — conversation history summarized; keep going."
 
     def _menu_models(self):
-        """The models to offer in the switcher for the active provider."""
-        if self.provider == "codex":
-            return [(m["label"], m["id"]) for m in self._codex_models]
-        if self.provider == "agy":
-            catalog = self._agy_models or agyworker.fallback_models()
-            fams = agyworker.group_model_families(catalog)
-            return [(g["family_label"], g["family_id"]) for g in fams]
+        """The models to offer in the switcher: MODELS minus the families this login has no
+        access to. Hardcoding the full list meant offering Fable to a colleague whose CLI
+        has no Fable — and picking it raised no error, because the CLI silently falls back
+        to the account default, so the overlay just appeared to ignore the click. Falls back
+        to the full list whenever entitlement can't be read (see modelresolve)."""
+        if _is_alt(self.provider):
+            return [(m["label"], m["id"]) for m in self._alt_models()]
         if not MODEL_MENU_FILTER:
             return list(MODELS)
         try:
@@ -8858,18 +9302,18 @@ class Overlay:
                 for lbl, v in self._effort_levels()]
 
     def _effort_levels(self):
-        """(label, value) per ⚡ level the live agent accepts."""
+        """(label, value) per ⚡ level the live agent accepts. Codex: what the current model
+        advertises (model/list), so the menu never offers a level that model would refuse.
+        AGY: the Thinking Levels agy reports for its model (its "thought_level" option)."""
         if self.provider == "agy":
-            catalog = self._agy_models or agyworker.fallback_models()
-            _, _, _, fam = agyworker.resolve_model_and_effort(catalog, self._model, self.effort)
-            efforts = (fam or {}).get("efforts") or []
+            m = next((m for m in self._agy_models if m.get("id") == self._model), None)
+            if m is None and self._agy_models:
+                m = self._agy_models[0]
+            efforts = [e for e in ((m or {}).get("efforts") or []) if e in _AGY_EFFORTS]
             if not efforts:
                 return AGY_EFFORT_LEVELS
-            own = (fam or {}).get("default_effort")
-            auto = (f"Auto (model default: {_AGY_EFFORT_LABELS.get(own, own)})"
-                    if own else "Auto (model default)")
             return ([(_AGY_EFFORT_LABELS.get(e, e), e) for e in efforts]
-                    + [(auto, "auto")])
+                    + [("Default (your agy setting)", "")])
         if self.provider != "codex":
             return EFFORT_LEVELS
         m = next((m for m in self._codex_models if m.get("id") == self._model), None)
@@ -8913,7 +9357,8 @@ class Overlay:
         self.effort = level
         self._refresh_statusline()
         if changed:
-            _save_state(**{_effort_state_key(self.provider): level})
+            _save_state(**{(f"{self.provider}_effort" if _is_alt(self.provider)
+                            else "effort"): level})
             label = next((lbl for lbl, v in self._effort_levels() if v == level),
                          level or "default")
             self.add_sys(f"⚡ Effort is now {label}.")
@@ -9181,39 +9626,49 @@ class Overlay:
                                  "login on its own, no restart needed.")
         elif kind == "codex_sandbox":
             self._codex_sandbox = str(payload or "") or None
+        elif kind == "agy_quota":
+            # AGY's allowance (`agy usage`), in the same poll shape as Codex's.
+            if isinstance(payload, dict) and self.provider == "agy":
+                self._quota_polled = payload
+                self._refresh_statusline()
+                self._maybe_explain_ring()
         elif kind == "agy_models":
             self._agy_models = [m for m in (payload or []) if isinstance(m, dict)]
             pending, self._pending_model = self._pending_model, None
             if pending and self.provider == "agy":
-                valid_ids = {m.get("id") for m in self._agy_models}
-                valid_fams = {g["family_id"] for g in agyworker.group_model_families(self._agy_models)}
-                if pending in valid_ids or pending in valid_fams:
+                if any(m.get("id") == pending for m in self._agy_models):
                     self._chosen_model = pending
                     self.worker.set_model(pending)
-                else:
+                else:                          # agy no longer offers it: back to its default
                     _save_state(**{_model_state_key("agy"): None})
             self._refresh_statusline()
-        elif kind == "agy_quota":
-            if isinstance(payload, dict) and self.provider == "agy":
-                self._agy_pools = dict(payload.get("pools") or {})
-                self._quota_polled = {"windows": dict(payload.get("windows") or {}),
-                                      "status": payload.get("status")}
-                self._refresh_statusline()
-                self._maybe_explain_ring()
+        elif kind == "agy_mode":
+            self._agy_mode = str(payload or "") or None
         elif kind == "agy_auth":
             ok = bool((payload or {}).get("ok"))
             if self.provider == "agy" and ok == self._auth_dead:
                 self._auth_dead = not ok
                 if ok:
-                    self.add_sys("✅ AntiGravity login restored — your next message will go through.")
+                    self.add_sys("✅ AGY login restored — your next message will go through.")
+                elif self._can_setup_agy():
+                    self.add_err("⚠ AGY isn't signed in, so every message would fail.")
+                    self._offer_agy_setup("Sign in with the button below (or  agy login  in a "
+                                          "terminal) — the overlay picks the login up on its "
+                                          "own, no restart needed:", signin=True)
                 else:
-                    self.add_err("⚠ AntiGravity isn't signed in, so every message would fail. "
-                                 "In a terminal, run:  agy login  — the overlay notices the new "
+                    self.add_err("⚠ AGY isn't signed in, so every message would fail. In a "
+                                 "terminal, run:  agy login  — the overlay notices the new "
                                  "login on its own, no restart needed.")
         elif kind == "approval":
             self._approval_card(payload if isinstance(payload, dict) else {})
         elif kind == "approval_resolved":
-            self._retire_approval(payload, "— answered by Codex's reviewer")
+            if isinstance(payload, dict):     # the worker says how it ended (timed out, withdrawn)
+                self._retire_approval(payload.get("rid"), str(payload.get("note") or ""))
+            elif self.provider == "agy":      # agy withdrew it: the turn stopped or moved on
+                self._retire_approval(payload, "— withdrawn")
+            else:
+                self._retire_approval(payload, "— answered by Codex's reviewer")
+            self._approval_status()
         elif kind == "turn_done":
             self._md_finalize()          # the turn ended → give the last line full block styling
             self._finish_turn_copy()     # then a Copy button under the reply
@@ -9421,13 +9876,15 @@ class Overlay:
         elif kind == "sessions":
             store, rows = payload
             self._show_session_rows(store, rows)
-        elif kind == "codex_sessions":
-            if self.provider == "codex":
+        elif kind in ("codex_sessions", "agy_sessions"):
+            mine = kind.split("_", 1)[0]
+            if self.provider == mine:
                 rows = [sessions.Session(r["id"], None, r.get("title") or "(untitled)",
                                          r.get("subtitle") or "", None, 0,
                                          float(r.get("mtime") or 0))
                         for r in (payload or []) if isinstance(r, dict) and r.get("id")]
-                self._show_session_rows(_CodexThreads(self), rows)
+                store = _AgyThreads(self) if mine == "agy" else _CodexThreads(self)
+                self._show_session_rows(store, rows)
             else:
                 self._sessions_loading = False
         elif kind == "sessions_failed":
@@ -9454,6 +9911,8 @@ class Overlay:
             self._show_overlay_update_result(payload)
         elif kind == "codex_setup_result":
             self._show_codex_setup_result(payload)
+        elif kind == "agy_setup_result":
+            self._show_agy_setup_result(payload)
         elif kind == "cli_update":
             self._show_cli_update_notice(payload)
         elif kind == "cli_update_result":
@@ -9463,10 +9922,16 @@ class Overlay:
         elif kind == "cli_auto_result":
             self._show_cli_auto_result(payload)
 
-    # ── Codex approvals ──
+    # ── Codex / AGY approvals ──
     _APPROVAL_HEADS = {"command": "Codex wants to run a command",
                        "files": "Codex wants to change files",
-                       "permissions": "Codex wants extra permissions"}
+                       "permissions": "Codex wants extra permissions",
+                       # Claude, on a machine whose policy sandboxes its commands (see
+                       # worker._ask_unsandboxed). One command, one answer: no session-wide
+                       # allow, which would be the blanket approval the card replaces.
+                       "unsandboxed": "Claude wants to run this outside the sandbox"}
+    _APPROVAL_CHOICES = (("Allow", "accept"), ("Allow for this session", "session"),
+                         ("Deny", "decline"))
 
     def _approval_card(self, info):
         """An in-chat card for a Codex approval request: what it wants, why, and three
@@ -9483,7 +9948,10 @@ class Overlay:
         card = tk.Frame(self.chat, bg=bg, highlightthickness=1, highlightbackground=T["border"],
                         cursor="arrow")
         wrap = max(self.px(160), self.chat.winfo_width() - self.px(90))
-        tk.Label(card, text=self._APPROVAL_HEADS.get(info.get("kind"), "Codex asks for approval"),
+        head = self._APPROVAL_HEADS.get(info.get("kind"), "Codex asks for approval")
+        if self.provider == "agy":
+            head = head.replace("Codex", "AGY")
+        tk.Label(card, text=head,
                  bg=bg, fg=T["text"], font=self.f_chip, anchor="w", justify="left"
                  ).pack(fill="x", padx=self.px(10), pady=(self.px(8), self.px(2)))
         detail = (info.get("command") or "\n".join(info.get("files") or [])
@@ -9491,7 +9959,14 @@ class Overlay:
         if info.get("grant_root"):
             detail = (detail + "\n" if detail else "") + f"write access to {info['grant_root']}"
         if detail:
-            tk.Label(card, text=self._clip_bubble(detail), bg=bg, fg=T["text"], font=self.f_mono,
+            # Verbatim, not _clip_bubble: that breaks long unbroken runs with spaces (for the
+            # chat's wrap speed), and a card must show the exact path or URL that Allow
+            # approves. A Label wraps a long word by itself. It keeps the first 2000
+            # characters, and says plainly how much of what is being approved isn't shown.
+            shown = detail[:2000]
+            if len(detail) > 2000:
+                shown += f"\n[{len(detail) - 2000:,} more characters not shown]"
+            tk.Label(card, text=shown, bg=bg, fg=T["text"], font=self.f_mono,
                      anchor="w", justify="left", wraplength=wrap
                      ).pack(fill="x", padx=self.px(10), pady=self.px(2))
         why = info.get("reason") or (f"in {info['cwd']}" if info.get("cwd") else "")
@@ -9501,9 +9976,13 @@ class Overlay:
                      ).pack(fill="x", padx=self.px(10), pady=(0, self.px(2)))
         row = tk.Frame(card, bg=bg)
         row.pack(fill="x", padx=self.px(10), pady=(self.px(4), self.px(9)))
-        for text, decision, fill, fg in (("Allow", "accept", T["accent"], T["on_accent"]),
-                                         ("Allow for this session", "session", T["field"], T["text"]),
-                                         ("Deny", "decline", T["field"], T["err"])):
+        for text, decision in self._APPROVAL_CHOICES:
+            if decision == "session" and info.get("kind") == "unsandboxed":
+                continue
+            if decision == "session" and self.provider == "agy" and not info.get("can_session"):
+                continue                     # agy offered no "always allow" for this one
+            fill, fg = {"accept": (T["accent"], T["on_accent"]),
+                        "decline": (T["field"], T["err"])}.get(decision, (T["field"], T["text"]))
             b = tk.Label(row, text=text, bg=fill, fg=fg, font=self.f_small, cursor="hand2",
                          padx=self.px(10), pady=self.px(3), highlightthickness=1,
                          highlightbackground=T["border"])
@@ -9525,11 +10004,16 @@ class Overlay:
         try:
             self.worker.respond_approval(rid, decision)
         except Exception as e:
-            self.add_err(f"Couldn't answer Codex: {type(e).__name__}: {e}")
+            self.add_err(f"Couldn't answer {self._provider_name()}: {type(e).__name__}: {e}")
             return
         self._retire_approval(rid, {"accept": "✓ Allowed", "session": "✓ Allowed for this session",
                                     "decline": "✕ Denied"}.get(decision, decision))
-        self._set_status("thinking…" if self.busy else "")
+        self._approval_status()
+
+    def _approval_status(self):
+        """The status line once a card is settled: still waiting while another card is up."""
+        self._set_status("waiting for your approval…" if self._approval_cards
+                         else "thinking…" if self.busy else "")
 
     def _retire_approval(self, rid, text):
         """Replace a card's buttons with what happened to it. Idempotent."""
@@ -9545,15 +10029,13 @@ class Overlay:
 
     def _intro(self):
         self._ins(self._header_text(), "ah")
-        if self.provider == "codex":
-            hello = ("Codex here — floating on top of everything. Ask me anything and I'll look "
-                     "at your screen to help.\n")
-        elif self.provider == "agy":
-            hello = ("AntiGravity here — floating on top of everything. Ask me anything and I'll "
-                     "look at your screen to help.\n")
-        else:
-            hello = ("Hi — I float on top of everything. Ask me anything and I'll look at "
-                     "your screen to help.\n")
+        hello = ("Codex here — floating on top of everything. Ask me anything and I'll look "
+                 "at your screen to help.\n" if self.provider == "codex" else
+                 "AGY here (Google's agent) — floating on top of everything. Ask "
+                 "me anything and I'll look at your screen to help.\n"
+                 if self.provider == "agy" else
+                 "Hi — I float on top of everything. Ask me anything and I'll look at "
+                 "your screen to help.\n")
         self._ins(hello + platform_text(
                   "Enter to send · Shift+Enter for a new line · Ctrl +/− to zoom text · "
                   "drag an edge to resize."), "a")
@@ -9569,9 +10051,7 @@ class Overlay:
                 self._keyboard.unhook_all()
         except Exception:
             pass
-        if IS_MAC:
-            remove_status_item()
-        else:
+        if not IS_MAC:
             remove_tray_icon()           # now, before os._exit: no ghost icon left behind
         try:
             self.worker.interrupt()      # stop any in-flight turn so it can close cleanly

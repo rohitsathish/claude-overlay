@@ -1,12 +1,12 @@
-"""Tests for AntiGravity provider UI integration, mid-chat switching with user choice,
+"""What the fork adds to the UI around AGY mode: the remembered model, mid-chat switching with user choice,
 and responsive layout/spacing/settings popover invariants."""
 import json
-import tkinter as tk
+import time
 
 import pytest
 
 import claude_overlay as co
-import agyworker as aw
+import agyextra
 from conftest import chat_text
 
 
@@ -26,20 +26,14 @@ def _send_and_reply(ov, user_msg, reply_msg):
     ov._handle("turn_done", None)
 
 
-def _sample_agy_models():
-    return aw.parse_agy_models(
-        "gemini-4-neon-low\tGemini Neon (Low)\n"
-        "gemini-4-neon-high\tGemini Neon (High)\n"
-        "gemini-helium-low\tGemini Helium (Low)\n"
-        "gemini-helium-xhigh\tGemini Helium (XHigh)\n"
-        "gemini-4-hydrogen-low\tGemini Hydrogen (Low)\n"
-        "gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)\n"
-        "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
-        "claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n"
-    )
+def _agy_models(*ids):
+    return [{"id": i, "label": lbl, "efforts": ["low", "medium", "high", "xhigh"],
+             "default_effort": "high", "is_default": i == "gemini-4-neon"}
+            for i, lbl in (("gemini-4-neon", "Gemini Neon"), ("gemini-helium", "Gemini Helium"),
+                           ("claude-opus-5-5", "Claude Opus 5.5")) if not ids or i in ids]
 
 
-# ── AntiGravity palettes, menus, persistence & quota ─────────────────────────
+# ── AGY palette, menus, persistence & quota ──────────────────────────────────
 
 @pytest.mark.parametrize("theme", ["light", "dark"])
 def test_agy_palette_shares_collision_pattern(theme):
@@ -56,28 +50,19 @@ def test_switch_to_agy_recolors_and_sets_branding(overlay):
     overlay.switch_provider("agy")
     assert overlay.provider == "agy"
     assert dict(co.T) == overlay._palette_for("agy")
-    assert overlay.title_lbl.cget("text") == "AntiGravity"
+    assert overlay.title_lbl.cget("text") == "AGY"
     assert overlay.entry.get("1.0", "end-1c") == co.AGY_PLACEHOLDER
-    assert "◈ AntiGravity" in chat_text(overlay)
+    assert "▲ AGY" in chat_text(overlay)
     assert co._load_state().get("provider") == "agy"
 
 
 def test_agy_model_and_effort_menus_and_persistence(overlay):
     overlay.switch_provider("agy")
-    models = _sample_agy_models()
-    overlay._handle("agy_models", models)
-    overlay._handle("model", "gemini-4-hydrogen-low")
-    menu = overlay._menu_models()
-    labels = [lbl for lbl, _ in menu]
-    assert "Gemini Neon" in labels
-    assert "Gemini Helium" in labels
-    assert "Gemini Hydrogen" in labels
-    assert "Orchestrator (Neon)" in labels
-    assert "Claude Opus 5.5" in labels
-    assert overlay._model_label() == "Gemini Hydrogen"
-
-    effs = [v for _, v in overlay._effort_levels()]
-    assert effs == ["low", "medium", "auto"]
+    overlay._handle("agy_models", _agy_models())
+    overlay._handle("model", "gemini-helium")
+    assert [lbl for lbl, _ in overlay._menu_models()] == ["Gemini Neon", "Gemini Helium",
+                                                          "Claude Opus 5.5"]
+    assert overlay._model_label() == "Gemini Helium"
     overlay._handle("effort", "medium")
     assert co._load_state().get("agy_effort") == "medium"
     assert co._startup_effort("agy") == "medium"
@@ -87,48 +72,57 @@ def test_agy_model_and_effort_menus_and_persistence(overlay):
     assert ("set_model", ("gemini-helium",)) in overlay.worker.calls
 
 
-def test_agy_remembered_model_waits_for_catalog(overlay, tmp_path, monkeypatch):
+def test_agy_menu_before_agy_has_answered_offers_the_last_known_list(overlay, tmp_path, monkeypatch):
+    monkeypatch.setattr(agyextra, "_CACHE", tmp_path / "models.json")
+    overlay.switch_provider("agy")
+    assert ("Gemini Helium", "gemini-helium") in overlay._menu_models()      # built in
+    agyextra.remember_models(_agy_models("gemini-4-neon"))
+    assert overlay._menu_models() == [("Gemini Neon", "gemini-4-neon")]       # last reported
+
+
+def test_agy_remembered_model_waits_for_the_list(overlay, tmp_path, monkeypatch):
+    # The owner's own state file, as the fork's first AGY worker left it.
     p = tmp_path / "state.json"
-    p.write_text(json.dumps({"agy_model": "gemini-helium"}), "utf-8")
+    p.write_text(json.dumps({"provider": "agy", "agy_model": "gemini-helium",
+                             "agy_effort": "medium", "agy_last_session": {
+                                 "id": "0b44eb8c-0000-4000-8000-000000000000",
+                                 "ts": time.time(), "cwd": co.WORKING_DIR}}), "utf-8")
     monkeypatch.setattr(co, "STATE_FILE", p)
     overlay.switch_provider("agy")
-    overlay.worker.calls.clear()
-    overlay._chosen_model = co._startup_model("agy")
-    overlay._apply_remembered_model()
+    assert overlay.effort == "medium"
+    assert overlay._resume_btn is not None                 # the saved conversation is offered
     assert not [c for c in overlay.worker.calls if c[0] == "set_model"]
-    overlay._handle("agy_models", _sample_agy_models())
+    overlay._handle("agy_models", _agy_models())
     assert ("set_model", ("gemini-helium",)) in overlay.worker.calls
 
 
-def test_agy_dual_pool_quota_and_usage_panel(overlay):
+def test_agy_forgets_a_model_it_no_longer_offers(overlay):
+    co._save_state(agy_model="gemini-old")
     overlay.switch_provider("agy")
-    overlay._handle("agy_quota", {
-        "pool": "gemini",
-        "pools": {
-            "gemini": {
-                "label": "Gemini Models",
-                "windows": {
-                    "five_hour": {"utilization": 0.74, "resets_at": None},
-                    "seven_day": {"utilization": 0.20, "resets_at": None},
-                },
-            },
-            "claude_gpt": {
-                "label": "Claude and GPT models",
-                "windows": {
-                    "five_hour": {"utilization": 0.10, "resets_at": None},
-                    "seven_day": {"utilization": 0.0, "resets_at": None},
-                },
-            },
-        },
-        "windows": {
-            "five_hour": {"utilization": 0.74, "resets_at": None},
-            "seven_day": {"utilization": 0.20, "resets_at": None},
-        },
-        "status": None,
-    })
-    assert "5h 74%" in overlay.quota_lbl.cget("text")
+    overlay._handle("agy_models", _agy_models())
+    assert not [c for c in overlay.worker.calls if c[0] == "set_model"]
+    assert co._load_state().get("agy_model") is None
+
+
+def test_a_model_picked_before_the_list_beats_the_remembered_one(overlay):
+    co._save_state(agy_model="gemini-helium")
+    overlay.switch_provider("agy")
+    overlay._switch_model("gemini-4-neon")
+    overlay.worker.calls.clear()
+    overlay._handle("agy_models", _agy_models())
+    assert not [c for c in overlay.worker.calls if c[0] == "set_model"]
+    assert overlay._chosen_model == "gemini-4-neon"
+
+
+def test_agy_usage_panel_names_the_other_allowance(overlay):
+    overlay.switch_provider("agy")
+    overlay._handle("model", "gemini-helium")
+    mine = {"seven_day": {"utilization": 0.74, "resets_at": None}}
+    overlay._handle("agy_quota", {"windows": mine, "status": None, "pools": {
+        "gemini": mine, "claude_gpt": {"seven_day": {"utilization": 0.10, "resets_at": None}}}})
+    assert "week 74%" in overlay.quota_lbl.cget("text")
     panel = overlay._usage_panel_text()
-    assert "5h" in panel and "74%" in panel and "3p" in panel
+    assert "74%" in panel and "Claude/GPT" in panel and "week 10%" in panel
 
 
 def test_agy_auth_gate_holds_sends_and_recovers(overlay):
@@ -186,7 +180,7 @@ def test_transfer_context_preserves_chat_and_sends_transcript_once(overlay):
     assert "context transferred" in chat_text(overlay)
     assert overlay._handoff_pending is True
 
-    # First prompt to AntiGravity receives transferred context + user message
+    # First prompt to AGY receives transferred context + user message
     overlay.auto_shot = False
     _type(overlay, "Now multiply that by 5")
     overlay._send_or_stop()
@@ -226,7 +220,7 @@ def test_multi_switch_chain_a_to_b_to_c_and_back_to_a_no_duplication(overlay):
     assert prompt.count("User: Q2") == 1
     assert prompt.count("Assistant (Codex): A2") == 1
     assert prompt.count("User: Q3") == 1
-    assert prompt.count("Assistant (AntiGravity): A3") == 1
+    assert prompt.count("Assistant (AGY): A3") == 1
     assert prompt.count("Conversation context transferred") == 1
     assert "Q4" in prompt
 
@@ -352,24 +346,19 @@ def test_handoff_context_retry_does_not_duplicate_user_turn(overlay):
 
 
 def test_unmapped_titlebar_keeps_full_labels_and_statusline(overlay, monkeypatch):
-    """Before first map Tk reports winfo_width()==1; never collapse to AGY or hide labels."""
+    """Before first map Tk reports winfo_width()==1; never hide labels for that."""
     overlay._model = "claude-opus-4-8"
     overlay._quota_polled = {"windows": {"seven_day": {"utilization": 0.58}}}
     monkeypatch.setattr(overlay.titlebar, "winfo_width", lambda: 1)
     monkeypatch.setattr(overlay.statusline_frame, "winfo_width", lambda: 1)
-    overlay._last_switch_compact = None
+    overlay._last_switch_tight = None
     overlay._on_titlebar_configure()
     overlay._fit_statusline_text()
-    assert dict(overlay._switch_display_labels())["agy"] == "AntiGravity"
     assert f"v{co.__version__}" in overlay.ver_lbl.cget("text")
 
 
-@pytest.mark.parametrize("w,h,expect_short", [
-    (340, 480, True),
-    (440, 640, True),
-    (760, 720, False),
-])
-def test_responsive_layout_invariants_across_sizes(overlay, monkeypatch, w, h, expect_short):
+@pytest.mark.parametrize("w,h", [(340, 480), (440, 640), (760, 720)])
+def test_responsive_layout_invariants_across_sizes(overlay, monkeypatch, w, h):
     overlay._model = "claude-opus-4-8"
     overlay._quota_polled = {"windows": {"seven_day": {"utilization": 0.58}}}
     pw, ph = overlay.px(w), overlay.px(h)
@@ -383,11 +372,9 @@ def test_responsive_layout_invariants_across_sizes(overlay, monkeypatch, w, h, e
             monkeypatch.setattr(overlay.titlebar, "winfo_width", lambda: pw)
         if overlay.statusline_frame.winfo_width() <= 1 or not overlay.root.winfo_ismapped():
             monkeypatch.setattr(overlay.statusline_frame, "winfo_width", lambda: pw)
-        overlay._last_switch_compact = None
+        overlay._last_switch_tight = None
         overlay._on_titlebar_configure()
         overlay._fit_statusline_text()
-        labels = dict(overlay._switch_display_labels())
-        assert labels["agy"] == ("AGY" if expect_short else "AntiGravity")
         assert overlay.provider_switch.winfo_reqwidth() > 0
         assert overlay.entry.winfo_width() >= 0
         if w < 400:

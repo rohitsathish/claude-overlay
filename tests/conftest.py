@@ -26,6 +26,12 @@ import pytest
 # BEFORE the first `import config` anywhere (conftest imports before test modules).
 os.environ["CLAUDE_OVERLAY_CONFIG"] = os.path.join(
     tempfile.gettempdir(), "claude_overlay_test_no_user_config", "config.json")
+# Same for Claude Code's machine policy: config reads managed-settings.json at import, and
+# on a managed Mac that turns full access into auto mode (config.full_access_mode). Every
+# test sees an unmanaged machine; the policy tests pass their own folder. An env var, not
+# a patch, so it also holds for the tests that reload config.
+os.environ["CLAUDE_OVERLAY_MANAGED_SETTINGS_DIR"] = os.path.join(
+    tempfile.gettempdir(), "claude-overlay-tests-no-managed-settings")
 
 # Never route through a TeamClaude gateway that happens to run on the test machine: the
 # suite asserts the direct-CLI behaviour. tests/test_teamclaude.py turns it back on per test.
@@ -164,7 +170,7 @@ def _overlay_singleton():
     mp = pytest.MonkeyPatch()
     mp.setattr(co, "ClaudeWorker", FakeWorker)
     mp.setattr(co, "CodexWorker", FakeWorker)     # the titlebar switch builds this one
-    mp.setattr(co, "AgyWorker", FakeWorker)       # and AntiGravity too
+    mp.setattr(co, "AgyWorker", FakeWorker)       # …and this one
     # Both CLIs "installed", whatever this machine has: a CI runner has no codex, and the
     # switch tests must not depend on it. Tests of the missing-CLI path patch it per test.
     mp.setattr(co.Overlay, "_cli_available", lambda self, provider: True)
@@ -297,9 +303,9 @@ def _clean_overlay(ov):
     ov._handoff_in_flight = None
     ov._turn_history_added = False
     ov._agy_models = []
-    ov._agy_pools = {}
     ov.__dict__.pop("_ring_told", None)   # …per agent, across Claude <-> Codex switches
     ov._codex_setup_btn_ref = None        # a "Set up Codex" click left working can't leak
+    ov._agy_setup_btn_ref = None          # …nor a "Set up AGY" one
     ov._ring_explained = False          # the ring introduces itself once; a leaked flag would
                                         # silence the introduction in whichever test runs next
     try:
@@ -341,6 +347,7 @@ def _clean_overlay(ov):
         ov._update_jump()               # …and must not leave the jump pill placed on screen
     except Exception:
         pass
+    ov._jump_hid = False                # nor a pending macOS repaint for that hidden pill
     try:
         ov._set_busy(False)             # busy flag + Send button image + busy_lbl text, together
     except Exception:

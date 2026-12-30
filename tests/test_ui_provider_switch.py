@@ -1,10 +1,12 @@
 """The titlebar's Claude ⇄ Codex switch: a live swap of agent AND look, with no relaunch.
 
 What has to hold: the palettes can be mapped onto each other role for role; after a switch
-no widget still wears the other agent's colours (except the collapsed orb, which keeps the
-Clawd look on purpose); the old worker can't write into the new conversation; and the
+no widget still wears the other agent's colours (except the collapsed orb's canvas, which
+keeps Claude's on purpose, under the live agent's icon); the old worker can't write into the new conversation; and the
 Codex-only pieces (model list, ⚡ levels, allowance, approval cards) are wired up."""
+import time
 import tkinter as tk
+from pathlib import Path
 
 import pytest
 
@@ -121,11 +123,76 @@ def test_the_old_worker_cannot_write_into_the_new_conversation(overlay):
     assert "FROM-CODEX" in chat_text(overlay)
 
 
-def test_collapsed_orb_keeps_the_clawd_look(overlay):
+def test_collapsed_orb_keeps_claudes_colours_behind_the_icon(overlay):
     before = (overlay.orb.cget("bg"), overlay.orb_name.cget("bg"))
     overlay.switch_provider("codex")
     assert (overlay.orb.cget("bg"), overlay.orb_name.cget("bg")) == before
     assert before[0] == co.THEMES[co.THEME]["bg"]
+
+
+@pytest.mark.parametrize("agent", ["codex", "agy"])
+def test_the_icon_follows_the_agent(overlay, agent, monkeypatch):
+    """Collapsed orb, pet frames and the window (Alt-Tab) / Dock icon are the live agent's;
+    back on Claude they are Clawd's again. The Windows taskbar button is Clawd throughout."""
+    import orbpet as op
+    stamped = []                    # what each platform call was handed: (call, icon)
+    taskbar = []
+    if co.IS_MAC:
+        monkeypatch.setattr(co, "set_dock_icon", lambda p: stamped.append(("dock", Path(p).stem)))
+        calls = {"dock"}
+    else:
+        monkeypatch.setattr(co, "set_window_icon",
+                            lambda hwnd, icon=None: stamped.append(("window", Path(icon).stem)))
+        monkeypatch.setattr(co, "set_window_app_id",        # the taskbar button: never a logo
+                            lambda hwnd, icon=co.APP_ICON, **k: taskbar.append(Path(icon).stem))
+        calls = {"window"}
+    overlay._pet_frames = op.render_all(overlay.orb_size)             # Clawd's, already drawn
+    assert overlay._orb_kind() == "claude" and overlay._app_icon() == co.APP_ICON
+    overlay.switch_provider(agent)
+    assert overlay._orb_kind() == agent
+    assert set(stamped) == {(c, f"orb_{agent}") for c in calls}
+    assert set(taskbar) <= {Path(co.APP_ICON).stem} and (co.IS_MAC or taskbar)
+    for ext in (".ico", ".png"):
+        assert (Path(co.__file__).parent / f"orb_{agent}{ext}").exists()
+    assert not overlay._pet_frames                                    # Clawd's frames are gone
+    rest = op.render_all(overlay.orb_size * overlay._orb_px, co.ORB_IMAGE_MARGIN, [op.REST],
+                         agent)[op.REST]
+    # the outline for the next collapse is the logo's already, whichever path draws the orb
+    assert overlay._orb_mask.tobytes() == rest.split()[3].tobytes()
+    overlay.orb_pet = False                                           # the still icon
+    overlay.toggle_collapse()
+    assert overlay._orb_mask.tobytes() == rest.split()[3].tobytes()   # the logo, where its pet rests
+    del stamped[:]
+    overlay.switch_provider("claude", force=True)                     # while collapsed
+    assert overlay._orb_kind() == "claude"
+    assert set(stamped) == {(c, Path(co.APP_ICON).stem) for c in calls}
+    assert set(taskbar) <= {Path(co.APP_ICON).stem}
+    assert overlay._orb_mask.tobytes() != rest.split()[3].tobytes()
+    assert overlay._orb_photo is overlay._orb_imgs[("claude", overlay.orb_size, False)]   # on show
+    overlay.toggle_collapse()
+
+
+def test_a_render_that_finishes_after_a_switch_is_dropped(overlay, monkeypatch):
+    """Clawd's frames, still being drawn when the agent changes, must not land on Codex."""
+    import threading
+    import orbpet as op
+    go, real = threading.Event(), op.render_all
+    monkeypatch.setattr(op, "render_all", lambda *a, **k: (go.wait(10), real(*a, **k))[1]
+                        if threading.current_thread().name == "orb-pet-render" else real(*a, **k))
+    overlay._pet_frames = None
+    overlay._pet_prepare()                                            # Clawd's, held at the gate
+    overlay.switch_provider("codex")
+    go.set()
+    deadline = time.time() + 10
+    while overlay._pet_rendering and time.time() < deadline:
+        time.sleep(0.01)
+    assert overlay._pet_frames is None and not overlay._pet_rendering
+
+
+def test_custom_orb_artwork_is_shown_for_every_agent(overlay, monkeypatch):
+    monkeypatch.setattr(co, "ORB_FLOAT", False)
+    overlay.switch_provider("codex")
+    assert overlay._orb_kind() == "claude" and overlay._app_icon() == co.APP_ICON
 
 
 def test_switch_segment_click(overlay):
@@ -187,6 +254,84 @@ def test_approval_card_answers_and_retires(overlay):
     assert ("respond_approval", (7, "accept")) in overlay.worker.calls
     assert 7 not in overlay._approval_cards
     assert overlay._approval_cards == {}
+
+
+def _card_labels(card):
+    out = []
+    for w in card.winfo_children():
+        if isinstance(w, tk.Label):
+            out.append(w.cget("text"))
+        else:
+            out += [b.cget("text") for b in w.winfo_children() if isinstance(b, tk.Label)]
+    return out
+
+
+def test_claude_asks_before_a_command_leaves_the_sandbox(overlay):
+    # Claude mode, on a machine whose policy sandboxes its commands: the card names the
+    # command and offers Allow / Deny — no session-wide allow.
+    overlay._handle("approval", {"rid": "claude-1", "kind": "unsandboxed",
+                                 "command": "open ~/Desktop", "reason": "Open the Desktop folder"})
+    labels = _card_labels(overlay._approval_cards["claude-1"]["card"])
+    assert "Claude wants to run this outside the sandbox" in labels
+    assert "open ~/Desktop" in labels and "Open the Desktop folder" in labels
+    assert "Allow" in labels and "Deny" in labels
+    assert "Allow for this session" not in labels
+    overlay._answer_approval("claude-1", "accept")
+    assert ("respond_approval", ("claude-1", "accept")) in overlay.worker.calls
+    assert overlay._approval_cards == {}
+
+
+def test_a_codex_card_keeps_its_session_wide_allow(overlay):
+    overlay.switch_provider("codex")
+    overlay._handle("approval", {"rid": 4, "kind": "command", "command": "x"})
+    assert "Allow for this session" in _card_labels(overlay._approval_cards[4]["card"])
+
+
+def test_a_card_the_worker_timed_out_says_so(overlay):
+    overlay._handle("approval", {"rid": "claude-2", "kind": "unsandboxed", "command": "x"})
+    entry = overlay._approval_cards["claude-2"]
+    overlay._handle("approval_resolved", {"rid": "claude-2", "note": "— no answer, so it didn't run"})
+    assert overlay._approval_cards == {}
+    assert entry["status"].cget("text") == "— no answer, so it didn't run"
+    assert not any(c[0] == "respond_approval" for c in overlay.worker.calls)
+
+
+def test_a_card_says_how_much_of_a_long_command_it_hides(overlay):
+    # Allow approves the whole command; the card shows 2000 characters of it.
+    cmd = "osascript -e '" + "a = 1; " * 400 + "'"          # well past 2000 characters
+    overlay._handle("approval", {"rid": "claude-3", "kind": "unsandboxed", "command": cmd})
+    labels = _card_labels(overlay._approval_cards["claude-3"]["card"])
+    assert any(f"[{len(cmd) - 2000:,} more characters not shown]" in t for t in labels)
+    overlay._handle("approval", {"rid": "claude-4", "kind": "unsandboxed", "command": "ls"})
+    assert not any("not shown" in t
+                   for t in _card_labels(overlay._approval_cards["claude-4"]["card"]))
+
+
+def test_a_card_shows_a_long_path_exactly_as_it_will_run(overlay):
+    # No spaces injected into a long unbroken run: what is shown is what Allow approves.
+    path = "/Users/x/" + "a" * 300 + "/report.pptx"
+    overlay._handle("approval", {"rid": "claude-5", "kind": "unsandboxed",
+                                 "command": f"open {path}"})
+    assert f"open {path}" in _card_labels(overlay._approval_cards["claude-5"]["card"])
+
+
+def test_unlocking_into_default_says_sandbox_exits_still_ask(overlay):
+    overlay.read_only = True
+    overlay._paint_ro_toggle()
+    before = chat_text(overlay)
+    overlay._apply_permission_mode("default")
+    added = chat_text(overlay)[len(before):]
+    assert "outside the sandbox asks you first" in added
+    assert "without asking" not in added
+
+
+def test_the_status_line_waits_while_any_card_is_still_up(overlay):
+    overlay._handle("approval", {"rid": "claude-6", "kind": "unsandboxed", "command": "a"})
+    overlay._handle("approval", {"rid": "claude-7", "kind": "unsandboxed", "command": "b"})
+    overlay._answer_approval("claude-6", "decline")
+    assert overlay.busy_lbl.cget("text") == "waiting for your approval…"
+    overlay._handle("approval_resolved", {"rid": "claude-7", "note": "— withdrawn"})
+    assert overlay.busy_lbl.cget("text") != "waiting for your approval…"
 
 
 def test_approval_resolved_elsewhere_and_expiry(overlay):
