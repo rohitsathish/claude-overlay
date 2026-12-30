@@ -2,8 +2,8 @@
 
 [← Back to the README](../README.md)
 
-The same overlay, feature for feature — the window, the screenshots, Codex mode, the
-collapsed Clawd, updates. It is the same code: only the layer that talks to the operating
+The same overlay, feature for feature — the window, the screenshots, Codex and AGY modes,
+the collapsed Clawd, updates. It is the same code: only the layer that talks to the operating
 system differs (`macutils.py` on a Mac, `win32utils.py` on Windows).
 
 ## Install
@@ -23,6 +23,10 @@ then double-click **`setup.command`** in the folder. It:
 - installs the `claude` CLI if it's missing (`curl -fsSL https://claude.ai/install.sh | bash`)
   and offers to log you in;
 - offers Codex mode (the `codex` CLI), exactly as on Windows;
+- offers AGY mode (the `agy` CLI, Google's AGY agent, about 300 MB): `install-agy.sh`
+  downloads it from Google, checks it against the published checksum **and** Google's code
+  signature, puts it in `~/.local/bin` without editing your shell profile, and offers
+  `agy login`;
 - installs the Python packages and builds **`Claude Overlay.app`** in the folder.
 
 Start it by double-clicking **`Claude Overlay.app`** (drag it to the Dock or to
@@ -46,6 +50,17 @@ copy of the app on your Desktop.
   (fix a slide, fill a cell). macOS asks once per app the first time; say yes there, or
   later in **Privacy & Security › Automation**.
 
+**On a managed Mac** (one whose `managed-settings.json` turns on Claude Code's sandbox),
+Claude's commands run inside that sandbox, and two of them cannot work there: `open`
+(show a folder, open a file) and `osascript` (change something in the app you have open).
+Claude asks to run those outside the sandbox. When the policy also turns
+`bypassPermissions` off, the overlay runs in **auto mode**: Claude Code's safety model
+reviews each such request and the command runs when it approves, with nothing for you to
+click. Where auto mode isn't available (or you chose `default` in
+`config.json`), the request comes to you as a card in the chat with the exact command —
+**Allow** runs it, **Deny** doesn't. Claude is told to keep everything else in the
+sandbox, where it asks nothing.
+
 macOS remembers these for the exact `Claude Overlay.app` it granted them to. Updates leave
 that launcher untouched unless it has to change (it only points at this folder; the app's
 code is not inside it), so the permissions carry over. Moving the folder, or deleting and
@@ -56,8 +71,8 @@ rebuilding the launcher, makes it a new app to macOS, and it asks once more.
 | | Windows | macOS |
 |---|---|---|
 | Show / hide hotkey (`HOTKEY`) | `Ctrl+Alt+Space` | `⌥⇧Space` — macOS keeps `⌃⌥Space` for switching input sources |
-| Bring it back when it's behind | the taskbar button | the Clawd icon in the **menu bar** (`TASKBAR_BUTTON` turns it off) |
-| Dock / taskbar | a taskbar button | no Dock icon: it runs as a menu-bar app, which is what lets it float over **full-screen** apps and follow you across Spaces |
+| Bring it back when it's behind | the taskbar button | the overlay's icon in the **Dock**: Clawd, or the Codex / AGY logo in those modes (`TASKBAR_BUTTON` turns it off) |
+| Dock / taskbar | a taskbar button | a Dock icon; the window follows you across Spaces and floats over **full-screen** apps on a second display (not yet on the main display) |
 | Zoom, paste, copy | `Ctrl` `+`/`−`/`0`, `Ctrl+V`, `Ctrl+C` | `⌘` `+`/`−`/`0`, `⌘V`, `⌘C` (the `Ctrl` ones work too) |
 | Quit | **✕** | **✕** or `⌘Q` |
 | Scroll | mouse wheel | mouse wheel or two fingers on the trackpad |
@@ -66,6 +81,7 @@ rebuilding the launcher, makes it a new app to macOS, and it asks once more.
 | `config.json`, `state.json`, `crash.log` | `%LOCALAPPDATA%\claude-overlay\` | `~/Library/Application Support/claude-overlay/` |
 | Setup · update · diagnose | `setup.cmd` · `update.cmd` · `Diagnose.cmd` | `setup.command` · `update.command` · `Diagnose.command` |
 | Set up Codex by hand | `install-codex.cmd` | `install-codex.sh` |
+| Set up AGY by hand | `install-agy.cmd` | `install-agy.sh` |
 | The stored login the allowance ring reads | `~/.claude/.credentials.json` | the same record in your login keychain, where the CLI keeps it on a Mac |
 
 Everything else — the [controls](controls.md), the [`config.json` settings](configuration.md),

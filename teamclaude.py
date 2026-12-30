@@ -150,7 +150,8 @@ def _enabled_accounts(data, provider):
 
 def _claude_overridden():
     env = os.environ
-    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL"):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_BEDROCK_BASE_URL", "ANTHROPIC_VERTEX_BASE_URL",
+                 "CLAUDE_CODE_GATEWAY_URL"):
         if (env.get(name) or "").strip():
             return True
     for name in ("CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"):
@@ -210,7 +211,7 @@ def codex_config_args(url, idle_ms=DEFAULT_CODEX_IDLE_MS):
     return [
         "-c", 'model_provider="teamclaude"',
         "-c", 'model_providers.teamclaude.name="teamclaude"',
-        "-c", f'model_providers.teamclaude.base_url="{url}/backend-api/codex"',
+        "-c", "model_providers.teamclaude.base_url=" + json.dumps(f"{url}/backend-api/codex"),
         "-c", 'model_providers.teamclaude.wire_api="responses"',
         "-c", "model_providers.teamclaude.supports_standalone_web_search=true",
         "-c", "model_providers.teamclaude.requires_openai_auth=false",

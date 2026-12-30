@@ -12,7 +12,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-__version__ = "1.29.0"
+__version__ = "1.33.0"
 
 IS_MAC = sys.platform == "darwin"
 
@@ -113,12 +113,16 @@ if IS_MAC:
 SETUP_SCRIPT = "setup.command" if IS_MAC else "setup.cmd"
 UPDATE_SCRIPT = "update.command" if IS_MAC else "update.cmd"
 CODEX_SETUP_SCRIPT = "install-codex.sh" if IS_MAC else "install-codex.cmd"
+AGY_SETUP_SCRIPT = "install-agy.sh" if IS_MAC else "install-agy.cmd"
 _MAC_TEXT = (
     ("irm https://claude.ai/install.ps1 | iex  in PowerShell",
      "curl -fsSL https://claude.ai/install.sh | bash  in Terminal"),
     ("`irm https://claude.ai/install.ps1 | iex`",
      "`curl -fsSL https://claude.ai/install.sh | bash`"),
     ("install-codex.cmd", "install-codex.sh"),
+    ("install-agy.cmd", "install-agy.sh"),
+    ("irm https://antigravity.google/cli/install.ps1 | iex  in PowerShell",
+     "curl -fsSL https://antigravity.google/cli/install.sh | bash  in Terminal"),
     ("setup.cmd", "setup.command"),
     ("update.cmd", "update.command"),
     ("Diagnose.cmd", "Diagnose.command"),
@@ -309,6 +313,10 @@ SINGLE_INSTANCE = _env_bool("CLAUDE_OVERLAY_SINGLE_INSTANCE", True)   # Windows:
                                  # of opening another one. False → several overlays at once.
 APP_ICON = "claude_overlay_2.ico"  # window + taskbar icon (Clawd). Path is relative to this
                                  # script (or absolute). "" → no custom icon (Tk default).
+                                 # Under Codex or AGY the stock setup shows that agent's logo
+                                 # on the window (Alt-Tab), the Dock tile and the collapsed orb
+                                 # (orb_codex / orb_agy); the taskbar button stays this. Change
+                                 # ORB_IMAGE or ORB_FLOAT and every agent shows what you set.
 APP_ID = "shengyanlin.claude-overlay"  # explicit Windows AppUserModelID. Without it a pythonw
                                  # app shows pythonw's icon in the taskbar and groups with other
                                  # Python apps; setting it makes the taskbar use APP_ICON instead.
@@ -331,8 +339,9 @@ ORB_PET_DEFAULT = True           # the collapsed orb behaves like a small deskto
                                  # blinks, glances around, waves at the pointer, shuffles while
                                  # a reply is running and cheers when it lands. Flip it live in
                                  # the ⚙ menu ("Animated icon"); the choice is remembered. Only
-                                 # for the stock floating Clawd (ORB_IMAGE as shipped + ORB_FLOAT);
-                                 # custom artwork stays still. Costs nothing while expanded: no
+                                 # for the stock floating icons (ORB_IMAGE as shipped + ORB_FLOAT:
+                                 # Clawd, or the Codex / AGY logo in those modes); custom
+                                 # artwork stays still. Costs nothing while expanded: no
                                  # timer runs then (see orbpet.py).
 ORB_PET_IMAGE = "claude_overlay_2.png"  # the artwork orbpet.py knows how to redraw
 # Fonts. Noto Sans/Serif TC cover Chinese + English in one family (closest free
@@ -449,6 +458,10 @@ MAX_INLINE_DOC_TOTAL_CHARS = 400_000   # ... and an aggregate, because the per-f
                             # extracted text as a rounding error while the model sees a flood.
 TOOL_IDLE_TIMEOUT = 1800    # once a tool call is in flight, allow a much longer silent gap
                             # (a long build/test can legitimately stream nothing for minutes)
+APPROVAL_TIMEOUT = TOOL_IDLE_TIMEOUT - 120   # how long an approval card waits for an answer.
+                            # Shorter than TOOL_IDLE_TIMEOUT on purpose: nothing streams while
+                            # a card is up, so a card left unanswered must decline itself
+                            # before the idle budget mistakes the wait for a dead transport.
 COMPACT_IDLE_TIMEOUT = 600  # /compact is one big summarization round-trip that streams nothing
                             # for a while (≈30s even on a small context); bound it generously
 MAX_PASTE_SOURCES = 8       # cap how many files one paste fans out into
@@ -488,9 +501,10 @@ CLI_UPDATE_CHECK = _env_bool("CLAUDE_OVERLAY_CLI_UPDATE_CHECK", True)   # on lau
                             # runs an older model. Set CLAUDE_OVERLAY_CLI_UPDATE_CHECK=0 to disable
                             # (e.g. a locked-down box where global npm installs aren't allowed)
 CLI_AUTO_UPDATE = _env_bool("CLAUDE_OVERLAY_CLI_AUTO_UPDATE", True)   # with the check on: at
-                            # every launch, look at BOTH CLIs (Claude's and Codex's) and update one
-                            # that's behind on its own instead of waiting for a click -- when npm
-                            # installed it (a native install updates itself). A live conversation
+                            # every launch, look at EVERY agent's CLI (Claude's, Codex's, agy) and
+                            # update one that's behind on its own instead of waiting for a click --
+                            # when npm installed it (a native Claude install updates itself), and
+                            # agy always (`agy update`). A live conversation
                             # is paused for it, never mid-reply; what you type meanwhile goes out
                             # afterwards, on the same conversation. Set
                             # CLAUDE_OVERLAY_CLI_AUTO_UPDATE=0 for the notice and button only.
@@ -626,10 +640,10 @@ THEMES = {
 }
 
 # ── Codex mode ──────────────────────────────────────────────────────────────
-# The titlebar's provider switch swaps the agent behind the overlay between Claude, Codex
-# (`codex app-server`, see codexworker.py), and AntiGravity (`agy` stream-json, see
-# agyworker.py), and re-skins the expanded window to match. The collapsed orb keeps its
-# Clawd artwork either way.
+# The titlebar's Claude ⇄ Codex switch swaps the agent behind the overlay for the `codex`
+# CLI (driven over `codex app-server`, the same JSON-RPC protocol the Codex desktop app and
+# IDE extension use — see codexworker.py) and re-skins the expanded window to match it.
+# The collapsed orb keeps its Clawd artwork either way.
 PROVIDER = "claude"             # startup default; the remembered switch position wins
 CODEX_MODEL = ""                # "" → whatever ~/.codex/config.toml (or the account) picks
 CODEX_EFFORT = "low"            # the overlay's own default, for the same reason EFFORT is
@@ -661,6 +675,43 @@ CODEX_EFFORT_LEVELS = [("Low", "low"), ("Medium", "medium"), ("High", "high"),
 CODEX_SYSTEM_APPEND = SYSTEM_APPEND.replace(
     "never use a structured multiple-choice question tool",
     "never use a structured question or user-input tool")
+
+# ── AGY mode ────────────────────────────────────────────────────────────────
+# The titlebar's third agent: Google's AGY CLI (`agy`), on the user's own agy
+# sign-in (its "Continue with Google" login — no API key), driven over `agy acp`: the Agent
+# Client Protocol, JSON-RPC on stdio (see agyworker.py). Its model and its "Thinking Level"
+# are session options; the ⚡ menu sets the level, the model menu the model.
+AGY_MODEL = ""                  # "" → agy's own default model
+AGY_EFFORT = "low"              # agy's Thinking Level: low / medium / high / xhigh, or "" for
+                                # agy's own setting. Low for the same reason CODEX_EFFORT is:
+                                # a floating chat lives on quick turnaround.
+AGY_EFFORT_LEVELS = [("Low", "low"), ("Medium", "medium"), ("High", "high"),
+                     ("Extra", "xhigh"), ("Default (your agy setting)", "")]   # fallback when
+                                                        # agy hasn't reported its own levels
+AGY_SYSTEM_APPEND = CODEX_SYSTEM_APPEND    # appended to agy's own system prompt per session
+                                           # (_meta.antigravity.systemPrompt.append)
+if IS_MAC:
+    # Claude only, so it is added AFTER the Codex brief is derived above (Codex has its own
+    # sandbox and its own approvals). On a Mac whose policy sandboxes Claude Code's commands
+    # (managed-settings.json: sandbox.enabled), `open` and `osascript` fail inside the
+    # sandbox — which is every "show me that folder" and all of the app automation the
+    # brief above describes. The CLI lets a single command ask to run outside it, and its
+    # permission step decides: Claude Code's safety model in auto mode (full_access_mode
+    # below, on such a Mac), or a card for the user otherwise (worker._ask_unsandboxed).
+    # This tells the model to ask straight away instead of failing once and then telling the
+    # user to open a terminal.
+    SYSTEM_APPEND += (
+        " Some Macs are managed so that your Bash tool runs inside a sandbox. `open` and "
+        "`osascript` cannot work in it (it has no Launch Services and no Apple Events), so "
+        "when Bash is sandboxed, run those two with dangerouslyDisableSandbox set to true "
+        "on the first try rather than failing once inside the sandbox; everything else "
+        "stays in the sandbox as usual. Claude Code's permission step then decides whether "
+        "the command runs (its safety reviewer in auto mode, otherwise a card the overlay "
+        "shows the user), so don't ask in prose first and don't tell the user to run the "
+        "command themselves. Work that needs neither command (reading files, "
+        "python-pptx/openpyxl on a file that isn't open) stays in the sandbox. If such a "
+        "command is refused, don't retry it or reach the same effect another way."
+    )
 
 # The Codex palettes. Live switching recolours every widget already on screen by mapping
 # each Claude palette value to the Codex value of the SAME role (and back), so the two
@@ -695,66 +746,29 @@ FONT_CODEX_TITLE = ["Segoe UI Variable Display", "Segoe UI Semibold", "Segoe UI"
 if IS_MAC:
     FONT_CODEX_TITLE = ["Helvetica Neue", "PingFang TC"]
 
-# ── AntiGravity mode (agy CLI) ───────────────────────────────────────────────
-AGY_MODEL = "gemini-4-hydrogen"   # family (uses AGY_EFFORT) or concrete id from `agy models`
-AGY_EFFORT = "low"                # quick overlay turnaround; "" / "auto" picks catalog default
-AGY_PERMISSION_MODE = "dangerously-skip-permissions"
-                                  # full-access mode ("dangerously-skip-permissions", "auto",
-                                  # "accept-edits", or "plan"). Read-only toggle always uses "plan".
-AGY_EFFORT_LEVELS = [("Low", "low"), ("Medium", "medium"), ("High", "high"),
-                     ("Extra high", "xhigh"), ("Auto (model default)", "auto")]
-# Built-in offline fallback matching live `agy models` output (used only when `agy models`
-# fails and no cache exists yet). Live `agy models` always takes precedence and is cached.
-AGY_FALLBACK_MODELS = [
-    ("gemini-4-neon-high", "Gemini Neon (High)"),
-    ("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
-    ("gemini-4-neon-medium", "Gemini Neon (Medium)"),
-    ("gemini-4-neon-low", "Gemini Neon (Low)"),
-    ("gemini-4-carbon-medium", "Gemini Carbon (Medium)"),
-    ("gemini-4-carbon-high", "Gemini Carbon (High)"),
-    ("gemini-4-carbon-low", "Gemini Carbon (Low)"),
-    ("gemini-helium-high", "Gemini Helium (High)"),
-    ("gemini-helium-xhigh", "Gemini Helium (XHigh)"),
-    ("gemini-helium-medium", "Gemini Helium (Medium)"),
-    ("gemini-helium-low", "Gemini Helium (Low)"),
-    ("gemini-4-hydrogen-high", "Gemini Hydrogen (High)"),
-    ("gemini-4-hydrogen-xhigh", "Gemini Hydrogen (XHigh)"),
-    ("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)"),
-    ("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)"),
-    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
-    ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
-    ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)"),
-    ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)"),
-    ("claude-opus-5-5-high", "Claude Opus 5.5 (High)"),
-    ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)"),
-    ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)"),
-    ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)"),
-]
-AGY_SYSTEM_APPEND = SYSTEM_APPEND.replace(
-    "never use a structured multiple-choice question tool",
-    "never use the ask_question, ask_permission, or any structured question tool")
-
-# AntiGravity palettes — same collision pattern as THEMES and CODEX_THEMES so _recolor
-# maps every widget role-for-role cleanly (light: field == on_accent, user_card == hover;
-# dark: border == sel).
+# The AGY palettes: the same roles and the same collision pattern as Claude's and Codex's
+# (light: field == on_accent, user_card == hover; dark: border == sel), so live switching
+# can map any of the three onto any other. The look: a deep teal as the one accent, on
+# faintly green-tinted neutrals; dark mode's accent is bright enough to carry dark text.
 AGY_THEMES = {
     "light": {
-        "bg": "#F7FAFA", "field": "#FFFFFF", "user_card": "#E6F2F2",
-        "text": "#132024", "muted": "#4E6168", "faint": "#85969C",
-        "accent": "#0F766E", "accent_hi": "#0D5E58", "on_accent": "#FFFFFF",
-        "border": "#D9E4E6", "tool_bg": "#EDF4F4", "err": "#C93B3B",
-        "sel": "#CBE8E5", "hover": "#E6F2F2",
-        "warn": "#C47A00", "menu_hi": "#E6F2F2", "on_menu_hi": "#132024",
+        "bg": "#FAFCFB", "field": "#FFFFFF", "user_card": "#E4F3EF",
+        "text": "#13201D", "muted": "#4E605B", "faint": "#869691",
+        "accent": "#0E8576", "accent_hi": "#0A6B5F", "on_accent": "#FFFFFF",
+        "border": "#DCE7E4", "tool_bg": "#EFF5F3", "err": "#D9363E",
+        "sel": "#C8EAE2", "hover": "#E4F3EF",
+        "warn": "#D98200", "menu_hi": "#E4F3EF", "on_menu_hi": "#13201D",
     },
     "dark": {
-        "bg": "#11181B", "field": "#182125", "user_card": "#1F3136",
-        "text": "#E6F0F2", "muted": "#9AB0B6", "faint": "#647980",
-        "accent": "#2DD4BF", "accent_hi": "#5EEAD4", "on_accent": "#FFFFFF",
-        "border": "#26363C", "tool_bg": "#172327", "err": "#F87171",
-        "sel": "#26363C", "hover": "#1D2A2F",
-        "warn": "#F5A623", "menu_hi": "#1F3136", "on_menu_hi": "#E6F0F2",
+        "bg": "#121816", "field": "#19211F", "user_card": "#21332F",
+        "text": "#E4EEEB", "muted": "#9CB0AA", "faint": "#667973",
+        "accent": "#3EC4B0", "accent_hi": "#64D6C5", "on_accent": "#05211C",
+        "border": "#2A3835", "tool_bg": "#18201E", "err": "#FF6B6B",
+        "sel": "#2A3835", "hover": "#1F2927",
+        "warn": "#F2A93B", "menu_hi": "#21332F", "on_menu_hi": "#E4EEEB",
     },
 }
+FONT_AGY_TITLE = list(FONT_CODEX_TITLE)
 
 # Max characters of prior conversation transcript included on the first prompt after a
 # mid-chat "Transfer context" provider switch (keeps handoff compact and bounded).
@@ -910,15 +924,14 @@ _USER_CONFIG_KEYS = {
     "OVERLAY_AUTO_UPDATE": _v_bool,            # false = the overlay's own notice + button only
     "TELEMETRY": _v_bool,                      # false = never send the anonymous usage ping
     "TELEMETRY_URL": _v_telemetry_url,         # "" = no endpoint; https only, see telemetry.state
-    # Providers (the titlebar Claude | Codex | AntiGravity switch)
+    # Codex and AGY modes (the titlebar Claude | Codex | AGY switch)
     "PROVIDER": _v_choice("claude", "codex", "agy"),  # seeds the first launch; the switch remembers
     "CODEX_MODEL": _v_str,
     "CODEX_EFFORT": _v_choice("", "auto", "low", "medium", "high", "xhigh", "max", "ultra"),
     "CODEX_SANDBOX": _v_choice("workspace-write", "danger-full-access"),
     "CODEX_APPROVALS_REVIEWER": _v_choice("auto_review", "user"),
     "AGY_MODEL": _v_str,
-    "AGY_EFFORT": _v_choice("", "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"),
-    "AGY_PERMISSION_MODE": _v_choice("dangerously-skip-permissions", "auto", "accept-edits", "plan"),
+    "AGY_EFFORT": _v_choice("", "low", "medium", "high", "xhigh"),
     "MAX_HANDOFF_CHARS": _v_num(1_000, 60_000, int),
     "TEAMCLAUDE": _v_bool,                     # false = never route through a local TeamClaude
     "TEAMCLAUDE_URL": _v_str,
@@ -967,6 +980,88 @@ _ENV_BEATS_JSON = {
 }
 
 
+# Claude Code's machine-wide policy, read only to choose the full-access mode below. It
+# changes only what the overlay ASKS the CLI for; the CLI enforces the policy either way.
+# Windows is left out on purpose: this has been verified only on a Mac, and a Windows
+# install keeps its old behaviour (the CLI runs a refused bypass as "default").
+if IS_MAC:
+    _MANAGED_SETTINGS_DIR = "/Library/Application Support/ClaudeCode"
+elif sys.platform.startswith("linux"):
+    _MANAGED_SETTINGS_DIR = "/etc/claude-code"
+else:
+    _MANAGED_SETTINGS_DIR = None
+
+
+def _managed_settings(base=None):
+    """managed-settings.json, then managed-settings.d/*.json in name order, merged one
+    level deep (a later file's key wins, and a later file's nested keys win inside a
+    section both set). Never raises: an unreadable policy file means we don't know, and
+    the overlay keeps its committed default. CLAUDE_OVERLAY_MANAGED_SETTINGS_DIR points
+    it elsewhere (the test suite uses that to stand in for an unmanaged machine)."""
+    if base is None:
+        base = os.environ.get("CLAUDE_OVERLAY_MANAGED_SETTINGS_DIR") or _MANAGED_SETTINGS_DIR
+    merged = {}
+    if not base:
+        return merged
+    files = [Path(base) / "managed-settings.json"]
+    try:
+        files += sorted(f for f in (Path(base) / "managed-settings.d").glob("*.json")
+                        if not f.name.startswith(".") and f.is_file())
+    except OSError:
+        pass
+    for f in files:
+        try:
+            if not f.is_file():          # a FIFO named *.json would block read_text
+                continue
+            data = json.loads(f.read_text("utf-8-sig"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        for key, val in data.items():
+            if isinstance(val, dict) and isinstance(merged.get(key), dict):
+                merged[key] = {**merged[key], **val}
+            else:
+                merged[key] = val
+    return merged
+
+
+def _policy_forbids(policy):
+    """(bypass forbidden, auto forbidden) under this policy."""
+    perms = policy.get("permissions")
+    perms = perms if isinstance(perms, dict) else {}
+    bypass = perms.get("disableBypassPermissionsMode") == "disable"
+    auto = (perms.get("disableAutoMode") == "disable"
+            or policy.get("disableAutoMode") == "disable")
+    return bypass, auto
+
+
+POLICY_FORBIDS_BYPASS, POLICY_FORBIDS_AUTO = _policy_forbids(_managed_settings())
+
+
+def full_access_mode(permission_mode, forbids_bypass, forbids_auto):
+    """What "full access" means: the mode a first launch starts in and Read-only OFF
+    returns to. The configured mode, with plan read as bypassPermissions (read-only isn't
+    full access) — unless the policy forbids that mode:
+      - bypassPermissions forbidden → auto mode. Asking for bypass there launched the CLI
+        in "default" instead, where every command that asks to leave a policy-enforced
+        sandbox (`open`, `osascript` on a managed Mac) came back to the overlay as a card
+        for the user. In auto mode Claude Code's own safety model answers those prompts,
+        so a command runs without a card when it approves (verified on such a Mac,
+        2026-12-04, at launch and after unlocking Read-only).
+      - auto forbidden too (or auto chosen but forbidden) → "default": the CLI asks, and
+        the overlay answers (worker._allow_tool) — a command that wants out of the
+        sandbox on a card.
+    An explicitly chosen acceptEdits/default stays. If the CLI turns auto down anyway (an
+    account without it), it falls back to "default" on its own and worker._note_mode says
+    so. Takes the policy as arguments so the UI passes its own copies (what tests patch)."""
+    mode = "bypassPermissions" if permission_mode == "plan" else permission_mode
+    if mode == "bypassPermissions" and forbids_bypass:
+        mode = "auto"
+    if mode == "auto" and forbids_auto:
+        mode = "default"
+    return mode
+
 def _perm_note(key):
     """When a skipped key is PERMISSION_MODE, spell out the mode still in force — the
     committed default is bypassPermissions (full access), so a typo'd read-only intent
@@ -974,6 +1069,8 @@ def _perm_note(key):
     if key != "PERMISSION_MODE":
         return ""
     mode = globals().get("PERMISSION_MODE")
+    if mode != "plan":   # what a launch really asks for once the machine's policy is applied
+        mode = full_access_mode(mode, POLICY_FORBIDS_BYPASS, POLICY_FORBIDS_AUTO)
     return f" — running in {mode!r}{', full access' if mode == 'bypassPermissions' else ''}"
 
 
@@ -1032,6 +1129,7 @@ def _apply_user_config():
 
 
 _apply_user_config()
+
 
 # A COPY, not the THEMES entry itself: the Claude ⇄ Codex switch rewrites T in place (every
 # module that did `from config import *` holds this same dict), and the source palettes

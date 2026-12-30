@@ -439,6 +439,29 @@ def run_codex_setup(repo=None):
         return None
 
 
+def run_agy_setup(repo=None):
+    """Run install-agy.cmd --from-app IN ITS OWN CONSOLE WINDOW and wait for it -- the
+    overlay's "Set up AGY" button. Returns the script's exit code (0 installed and signed
+    in, 2 installed but not signed in, 3 not installed), or None when it couldn't run at all.
+    Never raises; call it off the UI thread.
+
+    A visible console for the same reasons as run_codex_setup: the installer's output and
+    `agy login`'s browser sign-in are the progress and error UI, and the script pauses only
+    when it has something left to say. No timeout: a sign-in takes as long as it takes.
+    No OV_PYTHON: unlike install-codex.cmd (npm needs Windows' roots handed to Node.js),
+    nothing in install-agy.cmd runs Python -- PowerShell reads the Windows store itself."""
+    repo = repo or _REPO_DIR
+    script = os.path.join(repo, "install-agy.cmd")
+    if not os.path.exists(script):
+        return None
+    try:
+        p = subprocess.Popen(_cmd_c(script, "--from-app"), cwd=repo, env=dict(os.environ),
+                             creationflags=_CREATE_NEW_CONSOLE)
+        return p.wait()
+    except Exception:
+        return None
+
+
 # Win32 region calls — set argtypes so 64-bit handles aren't truncated.
 _gdi32, _user32 = ctypes.windll.gdi32, ctypes.windll.user32
 _gdi32.CreateRoundRectRgn.restype = wt.HRGN
@@ -470,6 +493,10 @@ _user32.EnumDisplayMonitors.restype = ctypes.c_int
 _user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, ctypes.c_uint]
 _user32.SetWindowDisplayAffinity.restype = ctypes.c_int
 _user32.GetForegroundWindow.restype = wt.HWND
+_user32.GetActiveWindow.restype = wt.HWND
+_user32.GetFocus.restype = wt.HWND
+_user32.SetFocus.restype = wt.HWND
+_user32.SetFocus.argtypes = [wt.HWND]
 # Extended window-style get/set — used to force a taskbar button onto the frameless
 # (overrideredirect) window. argtypes set so the 64-bit HWND isn't truncated.
 _user32.GetWindowLongW.restype = ctypes.c_long
@@ -647,6 +674,28 @@ _user32.WindowFromPoint.restype = wt.HWND
 _user32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
 _user32.MonitorFromPoint.restype = wt.HMONITOR
 MONITOR_DEFAULTTONULL = 0
+
+
+def hand_focus_to_tk(child):
+    """Move the keyboard focus from Tk's outer wrapper window to `child` (root.winfo_id()),
+    where Tk listens for it. Returns whether it had to.
+
+    Tk passes the focus inward when its wrapper is activated, but it can't while the window
+    is input-disabled: the focus then stays on the wrapper. Windows sees an active window, so
+    clicks no longer activate it, and Tk believes the app has no focus, so focus_set() and
+    focus_force() change nothing: no caret, and typing goes nowhere until some other window
+    has been activated. Only this thread's own focus moves, so nothing is taken from the app
+    the user is in. Call it on the thread that owns the window."""
+    try:
+        top = _user32.GetAncestor(child, GA_ROOT)
+        if not top or top == child or _user32.GetActiveWindow() != top:
+            return False
+        if _user32.GetFocus() not in (None, top):
+            return False                     # already inside the window
+        _user32.SetFocus(child)
+        return True
+    except Exception:
+        return False
 
 
 def window_in_view(hwnd):

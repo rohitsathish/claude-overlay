@@ -29,6 +29,8 @@ def test_constants_match_win32utils():
 def test_identity_calls_never_raise_before_any_window():
     macutils.set_dpi_awareness()
     macutils.set_app_user_model_id()
+    # TASKBAR_BUTTON is on by default, and on a Mac that means a Dock tile.
+    assert macutils._nsapp().activationPolicy() == AppKit.NSApplicationActivationPolicyRegular
     assert macutils.set_window_icon(0) is False
     assert macutils.ensure_taskbar_shortcut(__file__) == "skipped"
 
@@ -179,12 +181,14 @@ def test_the_scripts_macutils_runs_are_the_ones_named_in_config():
     import config
     assert config.UPDATE_SCRIPT == "update.command"
     assert config.CODEX_SETUP_SCRIPT == "install-codex.sh"
+    assert config.AGY_SETUP_SCRIPT == "install-agy.sh"
 
 
 def test_missing_scripts_fail_cleanly(tmp_path):
     ok, msg = macutils.run_overlay_update(str(tmp_path))
     assert ok is False and "update.command" in msg
     assert macutils.run_codex_setup(str(tmp_path)) is None
+    assert macutils.run_agy_setup(str(tmp_path)) is None
 
 
 @pytest.fixture
@@ -241,6 +245,14 @@ def test_run_codex_setup_passes_the_mode_and_the_python(tmp_path, fake_terminal,
         'echo "$1|$OV_PYTHON" > seen.txt\n[ "$1" = "--from-app" ] && exit 2\nexit 9\n')
     monkeypatch.setattr(macutils.sys, "executable", "/some where/python")
     assert macutils.run_codex_setup(str(tmp_path)) == 2
+    assert (tmp_path / "seen.txt").read_text().strip() == "--from-app|/some where/python"
+
+
+def test_run_agy_setup_passes_the_mode_and_the_python(tmp_path, fake_terminal, monkeypatch):
+    (tmp_path / "install-agy.sh").write_text(
+        'echo "$1|$OV_PYTHON" > seen.txt\n[ "$1" = "--from-app" ] && exit 2\nexit 9\n')
+    monkeypatch.setattr(macutils.sys, "executable", "/some where/python")
+    assert macutils.run_agy_setup(str(tmp_path)) == 2
     assert (tmp_path / "seen.txt").read_text().strip() == "--from-app|/some where/python"
 
 

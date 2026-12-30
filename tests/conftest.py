@@ -26,6 +26,12 @@ import pytest
 # BEFORE the first `import config` anywhere (conftest imports before test modules).
 os.environ["CLAUDE_OVERLAY_CONFIG"] = os.path.join(
     tempfile.gettempdir(), "claude_overlay_test_no_user_config", "config.json")
+# Same for Claude Code's machine policy: config reads managed-settings.json at import, and
+# on a managed Mac that turns full access into auto mode (config.full_access_mode). Every
+# test sees an unmanaged machine; the policy tests pass their own folder. An env var, not
+# a patch, so it also holds for the tests that reload config.
+os.environ["CLAUDE_OVERLAY_MANAGED_SETTINGS_DIR"] = os.path.join(
+    tempfile.gettempdir(), "claude-overlay-tests-no-managed-settings")
 
 # Never route through a TeamClaude gateway that happens to run on the test machine: the
 # suite asserts the direct-CLI behaviour. tests/test_teamclaude.py turns it back on per test.
@@ -51,6 +57,12 @@ os.environ["CLAUDE_CONFIG_DIR"] = os.path.join(
 # on the SAME module lock. Importing here makes that protection unconditional: by the
 # time the background thread runs, everything it needs is already in sys.modules.
 import worker  # noqa: E402,F401
+
+# The AGY worker saves the model list it is told; the suite's fake lists must not replace this
+# machine's real one.
+import agyextra  # noqa: E402
+agyextra._CACHE = agyextra._CACHE.__class__(
+    tempfile.mkdtemp(prefix="ov_agy_")) / "agy_models_cache.json"
 
 # Belt-and-suspenders for the one Tk init (and any stray second root): pin the Tcl/Tk
 # library dirs so the interpreter always finds them.
@@ -164,7 +176,7 @@ def _overlay_singleton():
     mp = pytest.MonkeyPatch()
     mp.setattr(co, "ClaudeWorker", FakeWorker)
     mp.setattr(co, "CodexWorker", FakeWorker)     # the titlebar switch builds this one
-    mp.setattr(co, "AgyWorker", FakeWorker)       # and AntiGravity too
+    mp.setattr(co, "AgyWorker", FakeWorker)       # …and this one
     # Both CLIs "installed", whatever this machine has: a CI runner has no codex, and the
     # switch tests must not depend on it. Tests of the missing-CLI path patch it per test.
     mp.setattr(co.Overlay, "_cli_available", lambda self, provider: True)
@@ -199,6 +211,17 @@ def _overlay_singleton():
     import tempfile
     from pathlib import Path as _Path
     mp.setattr(co, "STATE_FILE", _Path(tempfile.mkdtemp(prefix="ov_state_")) / "state.json")
+    # One _poll handles what fits in 12 ms; on a busy PC (the suite split across processes) that
+    # can be nothing, and what it leaves would land in a later test. Here one call takes it all.
+    real_poll = co.Overlay._poll
+
+    def poll_all(self):
+        real_poll(self)
+        for _ in range(200):
+            if self.ui_q.empty():
+                break
+            real_poll(self)
+    mp.setattr(co.Overlay, "_poll", poll_all)
     try:
         ov = co.Overlay()
     except Exception as e:
@@ -223,6 +246,11 @@ def _overlay_singleton():
 def _clean_overlay(ov):
     """Return the shared Overlay to a known baseline before each test."""
     import claude_overlay as co
+    # Hidden, as the suite promises: a test that let the event loop run may have let the startup
+    # taskbar nudge map the window, and a mapped one reports real (stale) widths.
+    if ov.root.state() != "withdrawn":
+        ov.root.withdraw()
+        ov.root.update_idletasks()
     # Cancel any after() timers a prior test may have scheduled (zoom re-render, region
     # re-apply, compaction animation, precapture) so none fires mid-next-test.
     for _attr in ("_rezoom_after", "_round_after", "_compact_anim_after",
@@ -238,12 +266,14 @@ def _clean_overlay(ov):
     # A CLI update a test claimed (a button click, an auto-update) and never finished: the
     # claim would refuse the next test's clicks and switches, a pause would leave it busy.
     ov._cli_op = None
+    ov.__dict__.pop("_cli_update_target", None)
     ov._cli_auto_queue = []
     ov._release_update_lock()           # an automatic overlay update a test started keeps the
     ov._ov_update_shown = False         # lock and the once-per-session offer flag otherwise
     ov._codex_paused = False
     ov._paused_worker = None
     ov._chosen_model = None
+    ov._pending_model = None
     ov._resume_started = None
     try:
         if not ov.expanded:
@@ -297,9 +327,9 @@ def _clean_overlay(ov):
     ov._handoff_in_flight = None
     ov._turn_history_added = False
     ov._agy_models = []
-    ov._agy_pools = {}
     ov.__dict__.pop("_ring_told", None)   # …per agent, across Claude <-> Codex switches
     ov._codex_setup_btn_ref = None        # a "Set up Codex" click left working can't leak
+    ov._agy_setup_btn_ref = None          # …nor a "Set up AGY" one
     ov._ring_explained = False          # the ring introduces itself once; a leaked flag would
                                         # silence the introduction in whichever test runs next
     try:
@@ -341,6 +371,7 @@ def _clean_overlay(ov):
         ov._update_jump()               # …and must not leave the jump pill placed on screen
     except Exception:
         pass
+    ov._jump_hid = False                # nor a pending macOS repaint for that hidden pill
     try:
         ov._set_busy(False)             # busy flag + Send button image + busy_lbl text, together
     except Exception:

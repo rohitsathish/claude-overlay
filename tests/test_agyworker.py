@@ -1,497 +1,682 @@
-"""Unit and subprocess integration tests for agyworker.py."""
+"""AgyWorker against a fake `agy` (tests/fake_agy_acp.py).
+
+The worker runs for real — its own `agy acp` process, reader thread, inbox and its CLI runs
+for the allowance and the login — and only the program on the other end is fake, so what is
+tested is the protocol handling: which events the UI gets for a turn, what each request
+carries, and how permission, failure, interrupt, compaction, resume and crash paths come
+out. No test talks to the real agy: every real turn spends the user's weekly allowance."""
 import json
-import ntpath
 import os
 import queue
 import sys
-import textwrap
 import time
-from pathlib import Path
+import types
 
 import pytest
 
 import agyworker as aw
 
-
-LIVE_MODELS_TSV = """\
-gemini-4-neon-high\tGemini Neon (High)
-gemini-4-neon-xhigh\tGemini Neon (XHigh)
-gemini-4-neon-medium\tGemini Neon (Medium)
-gemini-4-neon-low\tGemini Neon (Low)
-gemini-4-carbon-medium\tGemini Carbon (Medium)
-gemini-4-carbon-high\tGemini Carbon (High)
-gemini-4-carbon-low\tGemini Carbon (Low)
-gemini-helium-high\tGemini Helium (High)
-gemini-helium-xhigh\tGemini Helium (XHigh)
-gemini-helium-medium\tGemini Helium (Medium)
-gemini-helium-low\tGemini Helium (Low)
-gemini-4-hydrogen-high\tGemini Hydrogen (High)
-gemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)
-gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)
-gemini-4-hydrogen-low\tGemini Hydrogen (Low)
-gemini-pro-orchestrator-neon\tOrchestrator (Neon)
-gemini-pro-orchestrator\tOrchestrator (Carbon)
-claude-opus-5-5-low\tClaude Opus 5.5 (Low)
-claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
-claude-opus-5-5-high\tClaude Opus 5.5 (High)
-claude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)
-claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
-claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)
-"""
-
-LIVE_USAGE_JSON = json.dumps({
-    "conversation_id": "",
-    "status": "SUCCESS",
-    "command": {
-        "name": "usage",
-        "data": {
-            "groups": [
-                {
-                    "name": "Gemini Models",
-                    "buckets": [
-                        {
-                            "id": "gemini-weekly",
-                            "name": "Weekly Limit Remaining",
-                            "window": "weekly",
-                            "remaining_fraction": 0.80,
-                            "reset_time": "2026-12-29T06:22:59Z",
-                        },
-                        {
-                            "id": "gemini-5h",
-                            "name": "Five Hour Limit Remaining",
-                            "window": "5h",
-                            "remaining_fraction": 0.25,
-                            "reset_time": "2026-12-25T17:00:13Z",
-                        },
-                    ],
-                },
-                {
-                    "name": "Claude and GPT models",
-                    "buckets": [
-                        {
-                            "id": "3p-weekly",
-                            "name": "Weekly Limit Remaining",
-                            "window": "weekly",
-                            "remaining_fraction": 0.60,
-                        },
-                        {
-                            "id": "3p-5h",
-                            "name": "Five Hour Limit Remaining",
-                            "window": "5h",
-                            "remaining_fraction": 1.0,
-                        },
-                    ],
-                },
-            ]
-        },
-    },
-})
+FAKE = os.path.join(os.path.dirname(__file__), "fake_agy_acp.py")
 
 
-# ── CLI discovery ────────────────────────────────────────────────────────────
+@pytest.fixture
+def harness(tmp_path, monkeypatch):
+    log = tmp_path / "agy.jsonl"
+    auth = tmp_path / "auth"
+    # -I -S: Python's own startup is most of each fake's cost (1.3-2.3 s measured on a
+    # managed laptop), and the fake needs nothing from site-packages.
+    monkeypatch.setenv("CLAUDE_OVERLAY_AGY_CMD", json.dumps([sys.executable, "-I", "-S", FAKE]))
+    monkeypatch.setenv("FAKE_AGY_LOG", str(log))
+    monkeypatch.setenv("FAKE_AGY_AUTH_FILE", str(auth))
+    monkeypatch.delenv("FAKE_AGY_NEW_FAIL", raising=False)
+    mode_fail = tmp_path / "mode_fail"
+    monkeypatch.setenv("FAKE_AGY_MODE_FAIL", str(mode_fail))
+    monkeypatch.setattr(aw, "MCP_SERVERS", {})
+    workers = []
 
-def test_agy_command_env_override(monkeypatch):
-    monkeypatch.setenv("CLAUDE_OVERLAY_AGY_CMD", json.dumps([sys.executable, "-u", "fake.py"]))
-    assert aw.agy_command() == [sys.executable, "-u", "fake.py"]
+    class H:
+        auth_file = auth
+        mode_fail_file = mode_fail
 
+        def start(self, permission_mode="bypassPermissions", effort="low", wait_ready=True):
+            self.q = queue.Queue()
+            self.w = aw.AgyWorker(self.q, permission_mode=permission_mode, effort=effort)
+            workers.append(self.w)
+            self.w.start()
+            self.seen = []
+            if wait_ready:
+                self.wait("ready")
+            return self.w
 
-def test_agy_command_invalid_env_override_falls_back(monkeypatch):
-    monkeypatch.setenv("CLAUDE_OVERLAY_AGY_CMD", "not json")
-    monkeypatch.setattr(aw.shutil, "which", lambda name: "/usr/local/bin/agy")
-    assert aw.agy_command() == ["/usr/local/bin/agy"]
+        def wait(self, kind, timeout=15, pred=None):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                try:
+                    k, p = self.q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                self.seen.append((k, p))
+                if k == kind and (pred is None or pred(p)):
+                    return p
+            raise AssertionError(f"no {kind!r} within {timeout}s; saw {self.kinds()}")
 
+        def event(self, kind, timeout=15, pred=None):
+            for k, p in self.seen:
+                if k == kind and (pred is None or pred(p)):
+                    return p
+            return self.wait(kind, timeout, pred)
 
-def test_candidate_paths_windows_include_winget_and_localappdata(monkeypatch):
-    local = r"C:\Users\Tester\AppData\Local"
-    user = r"C:\Users\Tester"
-    roaming = r"C:\Users\Tester\AppData\Roaming"
-    pkg_root = ntpath.join(local, "Microsoft", "WinGet", "Packages")
-    winget_exe = ntpath.join(pkg_root, "Google.AntigravityCLI_123", "agy.exe")
-    monkeypatch.setattr(aw.os.path, "isdir", lambda p: p == pkg_root)
-    monkeypatch.setattr(
-        aw.glob, "glob",
-        lambda pat: [winget_exe] if "Google.AntigravityCLI*" in pat and pat.endswith(ntpath.join("Google.AntigravityCLI*", "agy.exe")) else [],
-    )
-    env = {
-        "LOCALAPPDATA": local,
-        "USERPROFILE": user,
-        "APPDATA": roaming,
-    }
-    paths = aw._candidate_agy_paths(env=env, platform_name="win32", home=user)
-    assert ntpath.join(local, "Microsoft", "WinGet", "Links", "agy.exe") in paths
-    assert winget_exe in paths
-    assert ntpath.join(user, ".local", "bin", "agy.exe") in paths
-    assert ntpath.join(roaming, "npm", "agy.cmd") in paths
+        def kinds(self):
+            return [k for k, _ in self.seen]
 
+        def entries(self):
+            if not log.exists():
+                return []
+            return [json.loads(l) for l in log.read_text("utf-8").splitlines() if l.strip()]
 
-def test_candidate_paths_posix():
-    paths = aw._candidate_agy_paths(env={}, platform_name="linux", home="/home/tester")
-    assert "/home/tester/.local/bin/agy" in paths
-    assert "/opt/homebrew/bin/agy" in paths
-    assert "/usr/local/bin/agy" in paths
+        def requests(self, method):
+            return [e["params"] for e in self.entries() if e.get("method") == method]
 
+        def responses(self):
+            return [e["response"] for e in self.entries() if "response" in e]
 
-def test_agy_command_uses_fallback_candidate_when_not_on_path(monkeypatch, tmp_path):
-    monkeypatch.delenv("CLAUDE_OVERLAY_AGY_CMD", raising=False)
-    monkeypatch.setattr(aw.shutil, "which", lambda name: None)
-    fake = tmp_path / "agy"
-    fake.write_text("#!/bin/sh\n", encoding="utf-8")
-    monkeypatch.setattr(aw, "_candidate_agy_paths", lambda: [str(fake)])
-    assert aw.agy_command() == [str(fake)]
+        def cli_runs(self, sub):
+            return [e["cli"] for e in self.entries() if e.get("cli", [None])[:1] == [sub]]
 
+        def wait_for(self, cond, timeout=10):
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                if cond():
+                    return
+                time.sleep(0.05)
+            raise AssertionError("condition never held")
 
-# ── Models parsing, grouping & caching ───────────────────────────────────────
-
-def test_parse_agy_models_all_live_entries():
-    models = aw.parse_agy_models(LIVE_MODELS_TSV)
-    assert len(models) == 23
-    ids = {m["id"] for m in models}
-    assert "gemini-4-neon-xhigh" in ids
-    assert "gemini-helium-low" in ids
-    assert "gemini-4-carbon-high" in ids
-    assert "gemini-4-hydrogen-medium" in ids
-    assert "gemini-pro-orchestrator-neon" in ids
-    assert "gemini-pro-orchestrator" in ids
-    assert "claude-opus-5-5-high" in ids
-    assert "claude-sonnet-5-5-low" in ids
-
-
-def test_parse_agy_models_strips_ansi_and_spinner_noise():
-    noisy = (
-        "\r\x1b[32m⠋ Fetching available models...\x1b[0m\r\n"
-        "gemini-4-hydrogen-low  Gemini Hydrogen (Low)\n"
-        "error: ignored\n"
-        "gemini-4-hydrogen-low\tDuplicate\n"
-        "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
-    )
-    models = aw.parse_agy_models(noisy)
-    assert [m["id"] for m in models] == [
-        "gemini-4-hydrogen-low",
-        "gemini-pro-orchestrator-neon",
-    ]
+    h = H()
+    yield h
+    for w in workers:
+        w.shutdown()
+        w.join(5)
 
 
-def test_group_model_families_orders_efforts_canonically():
-    fams = aw.group_model_families(aw.parse_agy_models(LIVE_MODELS_TSV))
-    by_id = {g["family_id"]: g for g in fams}
-    assert by_id["gemini-4-neon"]["efforts"] == ["low", "medium", "high", "xhigh"]
-    assert by_id["gemini-helium"]["family_label"] == "Gemini Helium"
-    assert by_id["gemini-pro-orchestrator-neon"]["efforts"] == []
-    assert by_id["claude-opus-5-5"]["efforts"] == ["low", "medium", "high"]
-    assert by_id["claude-sonnet-5-5"]["efforts"] == ["low", "medium", "high"]
+def test_command_override_then_path_then_installer_folder(monkeypatch, tmp_path):
+    monkeypatch.setenv("CLAUDE_OVERLAY_AGY_CMD", json.dumps(["x", "y"]))
+    assert aw.agy_command() == ["x", "y"]
+    monkeypatch.delenv("CLAUDE_OVERLAY_AGY_CMD")
+    monkeypatch.setattr(aw.shutil, "which", lambda n: None)
+    exe = tmp_path / ("agy.exe" if sys.platform == "win32" else "agy")
+    monkeypatch.setattr(aw, "_default_exe", lambda: str(exe))
+    monkeypatch.setattr(aw.agyextra, "find_winget", lambda: "")     # a dev PC may have one
+    assert aw.agy_command() is None
+    exe.write_text("x")
+    assert aw.agy_command() == [str(exe)]
+    monkeypatch.setattr(aw.shutil, "which", lambda n: "C:\\on\\path\\agy.exe")
+    assert aw.agy_command() == ["C:\\on\\path\\agy.exe"]
 
 
-def test_resolve_model_and_effort_never_emits_conflicting_flag():
-    models = aw.parse_agy_models(LIVE_MODELS_TSV)
-    mid, cli_eff, disp, _ = aw.resolve_model_and_effort(models, "gemini-4-hydrogen-low", "high")
-    assert mid == "gemini-4-hydrogen-high"
-    assert cli_eff is None
-    assert disp == "high"
-
-    mid2, cli_eff2, disp2, _ = aw.resolve_model_and_effort(models, "gemini-4-hydrogen", "xhigh")
-    assert mid2 == "gemini-4-hydrogen-xhigh"
-    assert cli_eff2 is None
-    assert disp2 == "xhigh"
-
-    mid3, cli_eff3, disp3, _ = aw.resolve_model_and_effort(models, "gemini-pro-orchestrator-neon", "low")
-    assert mid3 == "gemini-pro-orchestrator-neon"
-    assert cli_eff3 is None
-    assert disp3 == "auto"
-
-    mid4, cli_eff4, disp4, _ = aw.resolve_model_and_effort(models, "gemini-4-hydrogen", "auto")
-    assert mid4 == "gemini-4-hydrogen-medium"
-    assert cli_eff4 is None
-    assert disp4 == "auto"
+def test_startup_opens_a_session_with_the_overlays_settings(harness):
+    harness.start(permission_mode="bypassPermissions", effort="low")
+    assert harness.event("session") == "s-1"
+    models = harness.event("agy_models")
+    assert [m["id"] for m in models] == ["gem-a", "gem-b"]
+    assert models[0]["efforts"] == ["low", "medium", "high", "xhigh"]
+    assert models[0]["is_default"] and models[0]["default_effort"] == "high"
+    assert harness.event("agy_mode") == "auto"
+    (acp,) = [e["acp"] for e in harness.entries() if "acp" in e]
+    assert acp == ["acp", "--disable-telemetry"]
+    new = harness.requests("session/new")[0]
+    assert new["mcpServers"] == []
+    assert new["_meta"]["antigravity"]["systemPrompt"]["append"] == aw.AGY_SYSTEM_APPEND
+    assert harness.requests("session/set_mode")[0] == {"sessionId": "s-1", "modeId": "auto"}
+    assert {"sessionId": "s-1", "configId": "thought_level", "value": "low"} in \
+        harness.requests("session/set_config_option")
+    init = harness.requests("initialize")[0]
+    assert init["protocolVersion"] == 1 and init["clientCapabilities"]["terminal"] is False
 
 
-def test_load_models_caches_and_falls_back(monkeypatch, tmp_path):
-    cache_file = tmp_path / "agy_models_cache.json"
-    monkeypatch.setattr(aw, "_MODELS_CACHE_FILE", cache_file)
-    bin_file = tmp_path / "agy"
-    bin_file.write_text("v1", encoding="utf-8")
-    calls = []
-
-    def fake_run(cmd, **kw):
-        calls.append(cmd)
-        return type("R", (), {"returncode": 0, "stdout": LIVE_MODELS_TSV.encode("utf-8"), "stderr": b""})()
-
-    monkeypatch.setattr(aw.subprocess, "run", fake_run)
-    models1, src1 = aw.load_models(argv=[str(bin_file)], use_cache=True)
-    assert src1 == "live" and len(models1) == 23
-    assert len(calls) == 1
-
-    models2, src2 = aw.load_models(argv=[str(bin_file)], use_cache=True)
-    assert src2 == "cache" and len(models2) == 23
-    assert len(calls) == 1
-
-    # Simulate failure with stale cache absent -> fallback catalog
-    monkeypatch.setattr(aw, "_MODELS_CACHE_FILE", tmp_path / "empty_cache.json")
-    monkeypatch.setattr(aw.subprocess, "run", lambda *a, **k: (_ for _ in ()).throw(OSError("offline")))
-    models3, src3 = aw.load_models(argv=[str(bin_file)], use_cache=True)
-    assert src3 == "fallback" and len(models3) == 23
+def test_a_turn_streams_think_tool_text_result_then_usage(harness):
+    harness.start()
+    harness.w.ask("hello")
+    harness.wait("turn_done")
+    ctx = harness.wait("ctx")
+    seen = harness.seen
+    assert "".join(p for k, p in seen if k == "delta") == "Hello"
+    assert ("think", "Planning.\n\n") in seen
+    assert ("tool", ("Bash", {"command": "echo hi"})) in seen
+    assert sum(1 for k, _ in seen if k == "tool") == 1        # updates don't repeat the line
+    result = next(p for k, p in seen if k == "result")
+    assert result["is_error"] is False and result["subtype"] == "success"
+    kinds = harness.kinds()
+    assert kinds.index("tool") < kinds.index("delta") < kinds.index("result") \
+        < kinds.index("turn_done") < kinds.index("ctx")
+    assert ctx == pytest.approx(10.0)
+    assert ("ctx_tokens", 1000) in seen                       # the turn's opening 0 is ignored
+    assert harness.requests("session/prompt")[0]["prompt"] == [{"type": "text", "text": "hello"}]
 
 
-# ── Usage & auth parsing ─────────────────────────────────────────────────────
-
-def test_parse_usage_json_converts_remaining_to_utilization():
-    parsed_gem = aw.parse_usage_output(LIVE_USAGE_JSON, active_model="gemini-4-hydrogen-low")
-    assert parsed_gem["pool"] == "gemini"
-    assert parsed_gem["windows"]["five_hour"]["utilization"] == pytest.approx(0.75)
-    assert parsed_gem["windows"]["seven_day"]["utilization"] == pytest.approx(0.20)
-    assert parsed_gem["windows"]["five_hour"]["resets_at"] > 0
-
-    parsed_claude = aw.parse_usage_output(LIVE_USAGE_JSON, active_model="claude-opus-5-5-high")
-    assert parsed_claude["pool"] == "claude_gpt"
-    assert parsed_claude["windows"]["seven_day"]["utilization"] == pytest.approx(0.40)
-    assert parsed_claude["windows"]["five_hour"]["utilization"] == pytest.approx(0.0)
+def test_two_messages_in_one_turn_get_a_paragraph_break(harness):
+    harness.start()
+    harness.w.ask("TWO")
+    harness.wait("turn_done")
+    assert "".join(p for k, p in harness.seen if k == "delta") == "First.\n\nSecond."
 
 
-def test_parse_usage_text_tsv_fallback():
-    tsv = (
-        "Gemini Models\tWeekly Limit Remaining\t80%\t2026-12-29T06:22:59Z\n"
-        "Gemini Models\tFive Hour Limit Remaining\t26%\t2026-12-25T17:00:13Z\n"
-        "Claude and GPT models\tWeekly Limit Remaining\t100%\t\n"
-    )
-    parsed = aw.parse_usage_output(tsv, active_model="gemini-helium-medium")
-    assert parsed["windows"]["five_hour"]["utilization"] == pytest.approx(0.74)
-    assert parsed["windows"]["seven_day"]["utilization"] == pytest.approx(0.20)
+def test_read_only_asks_with_a_card_and_accept_picks_allow(harness):
+    harness.start(permission_mode="plan")
+    assert harness.event("agy_mode") == "default"
+    assert not harness.requests("session/set_mode")        # agy already opens in "default"
+    harness.w.ask("ASK")
+    card = harness.wait("approval")
+    assert card["rid"] == "1" and card["kind"] == "command"
+    assert card["command"] == "Remove-Item build" and card["reason"] == "Delete the build folder"
+    assert card["can_session"] is False     # agy's "always" is a permanent rule: never offered
+    harness.w.respond_approval("1", "accept")
+    harness.wait("turn_done")
+    resp = next(r for r in harness.responses() if r.get("id") == "1")
+    assert resp["result"] == {"outcome": {"outcome": "selected", "optionId": "allow"}}
+    assert "".join(p for k, p in harness.seen if k == "delta") == "done"
 
 
-def test_parse_usage_handles_missing_remaining_fraction_and_bad_values():
-    raw = json.dumps({
-        "command": {"data": {"groups": [
-            {"name": "Gemini Models", "buckets": [
-                {"window": "5h"},
-                {"window": "weekly", "remaining_fraction": True},
-            ]}
-        ]}}
-    })
-    assert aw.parse_usage_output(raw) is None
+# "session" (not offered) can only ever give a one-time allow: agy's "always" would save a
+# permanent rule to its settings, one that outranks Read-only from then on.
+@pytest.mark.parametrize("decision,option", [("session", "allow"), ("decline", "deny")])
+def test_approval_vocabulary(harness, decision, option):
+    harness.start(permission_mode="default")
+    harness.w.ask("ASK")
+    harness.wait("approval")
+    harness.w.respond_approval("1", decision)
+    harness.wait("turn_done")
+    resp = next(r for r in harness.responses() if r.get("id") == "1")
+    assert resp["result"]["outcome"]["optionId"] == option
 
 
-def test_check_auth_exit_codes(monkeypatch):
-    def run_rc(rc, out="", err=""):
-        monkeypatch.setattr(
-            aw.subprocess, "run",
-            lambda *a, **k: type("R", (), {"returncode": rc, "stdout": out.encode(), "stderr": err.encode()})(),
-        )
-    run_rc(0, "Signed in as user@example.com")
-    assert aw.check_auth(argv=["agy"])[0] is True
-    run_rc(1, "", "Not signed in")
-    assert aw.check_auth(argv=["agy"])[0] is False
-    run_rc(2, "", "unexpected")
-    assert aw.check_auth(argv=["agy"])[0] is None
+def test_an_edit_card_names_the_file(harness):
+    harness.start(permission_mode="acceptEdits")
+    assert harness.requests("session/set_mode")[0]["modeId"] == "accept-edits"
+    harness.w.ask("EDIT")
+    card = harness.wait("approval")
+    assert card["kind"] == "files" and card["files"] == ["C:\\work\\a.py"]
+    harness.w.respond_approval("1", "decline")
+    harness.wait("turn_done")
 
 
-# ── Command building & payload formatting ────────────────────────────────────
-
-def test_build_turn_cmd_plan_mode_never_disables_slash_commands():
-    cmd = aw.build_turn_cmd(
-        ["agy.exe"], model="gemini-4-hydrogen-low", effort="high",
-        conversation_id="conv-123", read_only=True, add_dirs=["C:\\shots"],
-    )
-    assert cmd[:5] == ["agy.exe", "--input-format", "stream-json", "--output-format", "stream-json"]
-    assert "--mode" in cmd and cmd[cmd.index("--mode") + 1] == "plan"
-    assert "--disable-slash-commands" not in cmd
-    assert "--dangerously-skip-permissions" not in cmd
-    assert "--effort" not in cmd   # suffixed model avoids conflict
-    assert "--conversation" in cmd and cmd[cmd.index("--conversation") + 1] == "conv-123"
-    assert "--add-dir" in cmd and cmd[cmd.index("--add-dir") + 1] == "C:\\shots"
+def test_full_access_answers_agy_itself_with_no_card(harness):
+    harness.start(permission_mode="bypassPermissions")
+    harness.w.ask("ASK")
+    harness.wait("turn_done")
+    assert "approval" not in harness.kinds()
+    resp = next(r for r in harness.responses() if r.get("id") == "1")
+    assert resp["result"] == {"outcome": {"outcome": "selected", "optionId": "allow"}}
 
 
-def test_build_turn_cmd_full_access_and_unsuffixed_effort():
-    cmd = aw.build_turn_cmd(
-        ["agy"], model="custom-base-model", effort="high",
-        read_only=False, permission_mode="dangerously-skip-permissions",
-    )
-    assert "--dangerously-skip-permissions" in cmd
-    assert "--effort" in cmd and cmd[cmd.index("--effort") + 1] == "high"
-    assert "--mode" not in cmd
+def test_auto_mode_still_shows_cards(harness):
+    harness.start(permission_mode="auto")
+    assert harness.event("agy_mode") == "auto"
+    harness.w.ask("ASK")
+    harness.wait("approval")
+    harness.w.respond_approval("1", "accept")
+    harness.wait("turn_done")
 
 
-def test_format_stream_input_shape():
-    raw = aw.format_stream_input("hello world")
-    assert raw.endswith("\n")
-    obj = json.loads(raw)
-    assert obj == {
-        "event": "user",
-        "message": {"role": "user", "content": [{"type": "text", "text": "hello world"}]},
-    }
+def test_interrupt_cancels_the_prompt(harness):
+    harness.start()
+    harness.w.ask("SLOW")
+    harness.wait("think")
+    harness.w.interrupt()
+    harness.wait("turn_done")
+    assert ("system", "⏹ stopped.") in harness.seen
+    assert harness.requests("session/cancel") == [{"sessionId": "s-1"}]
+    assert "result" not in harness.kinds()
 
 
-def test_tool_mapping_normalizes_overlay_icons():
-    assert aw._agy_tool_event("read_file", {"parameters": {"Path": "/a/b.py"}}) == ("Read", {"file_path": "/a/b.py"})
-    assert aw._agy_tool_event("run_command", {"parameters": {"CommandLine": "ls -la"}}) == ("Bash", {"command": "ls -la"})
-    assert aw._agy_tool_event("grep_search", {"parameters": {"Query": "foo"}}) == ("Grep", {"query": "foo"})
-    assert aw._agy_tool_event("search_web", {"parameters": {"query": "pytest"}}) == ("WebSearch", {"query": "pytest"})
-    assert aw._agy_tool_event("custom_tool", {"parameters": {"x": 1}}) == ("custom_tool", {"x": 1})
+def test_interrupt_answers_the_open_card_cancelled(harness):
+    harness.start(permission_mode="plan")
+    harness.w.ask("ASK")
+    harness.wait("approval")
+    harness.w.interrupt()
+    assert harness.wait("approval_resolved") == "1"
+    harness.wait("turn_done")
+    resp = next(r for r in harness.responses() if r.get("id") == "1")
+    assert resp["result"] == {"outcome": {"outcome": "cancelled"}}
+    assert ("system", "⏹ stopped.") in harness.seen
 
 
-def test_terminate_tree_windows_uses_ctrl_break_and_taskkill(monkeypatch):
-    monkeypatch.setattr(aw.sys, "platform", "win32")
-    monkeypatch.setattr(aw.signal, "CTRL_BREAK_EVENT", 1, raising=False)
-    events = []
+def test_stop_before_the_prompt_goes_out_never_sends_it(harness, monkeypatch):
+    harness.start()
+    real = harness.w._build_prompt
 
-    class FakeProc:
-        pid = 4242
-        def poll(self): return None
-        def send_signal(self, sig): events.append(("sig", sig))
-        def kill(self): events.append(("kill",))
-
-    monkeypatch.setattr(aw.subprocess, "run", lambda cmd, **kw: events.append(("run", cmd)))
-    aw._terminate_tree(FakeProc(), force=False)
-    assert events == [("sig", 1)]
-    events.clear()
-    aw._terminate_tree(FakeProc(), force=True)
-    assert ("run", ["taskkill", "/F", "/T", "/PID", "4242"]) in events
-    assert ("kill",) in events
+    def stop_while_reading_attachments(text, paths):
+        harness.w.interrupt()              # Stop clicked while the ask is still being prepared
+        return real(text, paths)
+    monkeypatch.setattr(harness.w, "_build_prompt", stop_while_reading_attachments)
+    harness.w.ask("hello")
+    harness.wait("turn_done")
+    assert ("system", "⏹ stopped.") in harness.seen
+    assert not harness.requests("session/prompt")
 
 
-# ── End-to-end streaming worker integration with a fake agy subprocess ───────
+def test_effort_model_and_mode_changes_reach_agy(harness):
+    harness.start(permission_mode="bypassPermissions", effort="low")
+    harness.w.set_effort("xhigh")
+    assert harness.wait("effort") == "xhigh"
+    harness.w.set_model("gem-b")
+    assert harness.wait("model") == "gem-b"
+    harness.w.set_permission_mode("plan")
+    assert harness.wait("permission_mode") == "plan"
+    assert harness.wait("agy_mode") == "default"
+    opts = harness.requests("session/set_config_option")
+    assert {"sessionId": "s-1", "configId": "thought_level", "value": "xhigh"} in opts
+    assert {"sessionId": "s-1", "configId": "model", "value": "gem-b"} in opts
+    assert harness.requests("session/set_mode")[-1] == {"sessionId": "s-1", "modeId": "default"}
+    # "" = agy's own level: back to what the session opened with before the overlay's "low"
+    harness.w.set_effort("")
+    assert harness.wait("effort") == ""
+    harness.wait_for(lambda: harness.requests("session/set_config_option")[-1]["value"] == "high")
 
-def _drain(q, timeout=5.0):
-    out = []
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            item = q.get(timeout=0.05)
-            out.append(item)
-            if item[0] == "turn_done":
-                return out
-        except queue.Empty:
-            continue
-    return out
+
+def test_a_level_agy_rejects_is_said_not_swallowed(harness):
+    harness.start()
+    harness.w.set_effort("max")
+    harness.wait("effort")
+    note = harness.event("system", pred=lambda p: "thinking level" in p)
+    assert "'max'" in note
 
 
-def test_worker_streams_events_dedupes_tools_and_resumes(monkeypatch, tmp_path):
-    fake = tmp_path / "fake_agy.py"
-    fake.write_text(textwrap.dedent("""\
-        import json, sys
-        args = sys.argv[1:]
-        if args == ["models"]:
-            sys.stdout.write("gemini-4-hydrogen-low\\tGemini Hydrogen (Low)\\ngemini-helium-high\\tGemini Helium (High)\\n")
-            sys.exit(0)
-        if args[:1] == ["usage"]:
-            sys.stdout.write(json.dumps({"command": {"data": {"groups": [
-                {"name": "Gemini Models", "buckets": [
-                    {"window": "5h", "remaining_fraction": 0.5},
-                    {"window": "weekly", "remaining_fraction": 0.8},
-                ]}
-            ]}}}) + "\\n")
-            sys.exit(0)
-        if args == ["login", "--status"]:
-            sys.stdout.write("Signed in as test@example.com\\n")
-            sys.exit(0)
-        # Persistent stream-json loop
-        conv_id = "conv-test-1"
-        if "--conversation" in args:
-            conv_id = args[args.index("--conversation") + 1]
-        sys.stdout.write(json.dumps({"event": "init", "conversation_id": conv_id, "init": {"model": "gemini-4-hydrogen-low"}}) + "\\n")
-        sys.stdout.flush()
-        for line in sys.stdin:
-            msg = json.loads(line)
-            if msg.get("event") != "user":
-                continue
-            txt = msg["message"]["content"][0]["text"]
-            assert "--dangerously-skip-permissions" in args
-            sys.stdout.write("not json noise\\n")
-            sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv_id, "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file", "tool_info": {"parameters": {"Path": "notes.md"}}}}) + "\\n")
-            sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv_id, "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file", "tool_info": {"parameters": {"Path": "notes.md"}}}}) + "\\n")
-            sys.stdout.write(json.dumps({"event": "step_update", "step_update": {"conversation_id": conv_id, "step_index": 2, "state": "ACTIVE", "step_type": "agent_response", "text_delta": "Echo: " + txt.splitlines()[-1]}}) + "\\n")
-            sys.stdout.write(json.dumps({"event": "result", "result": {"conversation_id": conv_id, "status": "SUCCESS", "response": "Echo: " + txt.splitlines()[-1], "usage": {"total_tokens": 1200}}}) + "\\n")
-            sys.stdout.flush()
-    """), encoding="utf-8")
-    monkeypatch.setenv("CLAUDE_OVERLAY_AGY_CMD", json.dumps([sys.executable, "-u", str(fake)]))
-    monkeypatch.setattr(aw, "_MODELS_CACHE_FILE", tmp_path / "cache.json")
-    ui_q = queue.Queue()
-    w = aw.AgyWorker(ui_q, permission_mode="bypassPermissions", effort="low")
+def test_read_only_mid_turn_stops_the_turn_first(harness):
+    harness.start(permission_mode="bypassPermissions")
+    harness.w.ask("SLOW")
+    harness.wait("think")
+    harness.w.set_permission_mode("plan")
+    assert harness.wait("permission_mode") == "plan"
+    kinds = harness.kinds()
+    assert kinds.index("turn_done") < kinds.index("permission_mode")
+    assert any("Read-only applies" in p for k, p in harness.seen if k == "system")
+
+
+def test_read_only_agy_refuses_is_not_confirmed(harness):
+    """agy still in "auto" after a failed switch: confirming Read-only would be false."""
+    harness.start(permission_mode="bypassPermissions")
+    harness.mode_fail_file.write_text("fail")
+    harness.w.set_permission_mode("plan")
+    assert harness.wait("permission_mode") == "bypassPermissions"
+    assert any("didn't switch" in p for k, p in harness.seen if k == "system")
+    assert "agy_mode" not in harness.kinds()[harness.kinds().index("permission_mode"):]
+
+
+def test_read_only_sends_nothing_while_agy_is_in_another_mode(harness):
+    """A session that came back in another mode, and the switch fails: nothing goes out."""
+    harness.start(permission_mode="bypassPermissions")
+    harness.mode_fail_file.write_text("fail")
+    harness.w._perm = "plan"                     # as after a resume into "auto"
+    harness.w.ask("hello")
+    err = harness.wait("error")
+    assert "Not sent" in err and "Read-only" in err
+    harness.wait("turn_done")
+    assert harness.requests("session/prompt") == []
+
+
+def test_a_stop_agy_ignores_ends_the_process_before_going_on(harness, monkeypatch):
+    """Clear while agy ignores session/cancel: its process (and what it started) is ended
+    before the new conversation opens, in a new process."""
+    monkeypatch.setattr(aw, "_CANCEL_WAIT", 1)
+    harness.start()
+    harness.w.ask("STUCK")
+    harness.wait("think")
+    old = harness.w._rpc
+    harness.w.reset()
+    harness.wait("reset_done", timeout=20)
+    assert old.proc.poll() is not None           # the stuck process is gone
+    harness.wait("ready")                        # the new conversation, in a new process
+    assert harness.w._rpc is not old and harness.w._rpc.alive
+    assert len(harness.requests("initialize")) == 2
+
+
+def test_a_process_that_wont_end_holds_the_clear_until_it_has(harness, monkeypatch):
+    """The kill fails: Clear must not go ahead (no reset_done, no new process) while the old
+    process lives -- and goes ahead once it is gone."""
+    monkeypatch.setattr(aw, "_CANCEL_WAIT", 1)
+    real_kill = aw._Rpc.kill_tree
+    monkeypatch.setattr(aw._Rpc, "kill_tree", lambda self: False)
+    harness.start()
+    harness.w.ask("STUCK")
+    harness.wait("think")
+    old = harness.w._rpc
+    harness.w.reset()
+    err = harness.wait("error", timeout=10)
+    assert "didn't stop" in err
+    time.sleep(1.5)
+    while not harness.q.empty():
+        harness.seen.append(harness.q.get_nowait())
+    assert "reset_done" not in harness.kinds() and "turn_done" not in harness.kinds()
+    assert len(harness.requests("initialize")) == 1 and old.proc.poll() is None
+    assert real_kill(old)                         # it ends after all (by hand, say)
+    harness.wait("reset_done", timeout=20)
+    harness.wait("ready")
+    assert len(harness.requests("initialize")) == 2
+
+
+def _pid_alive(pid):
+    if sys.platform == "win32":
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32")
+        k32.OpenProcess.restype = ctypes.c_void_p
+        h = k32.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code))
+        k32.CloseHandle(ctypes.c_void_p(h))
+        return code.value == 259                       # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def test_a_stuck_turn_ends_what_agy_started_too(harness, monkeypatch):
+    """The command agy is running dies with it -- not just agy.exe."""
+    monkeypatch.setattr(aw, "_CANCEL_WAIT", 1)
+    harness.start()
+    harness.w.ask("SPAWN")
+    harness.wait("think")
+    harness.wait_for(lambda: any("child" in e for e in harness.entries()))
+    child = next(e["child"] for e in harness.entries() if "child" in e)
+    assert _pid_alive(child)
+    harness.w.reset()
+    harness.wait("reset_done", timeout=20)
+    assert not _pid_alive(child)
+
+
+def test_kill_tree_is_never_agy_alone_passed_off_as_the_tree(monkeypatch):
+    """However the tree kill fails (job, taskkill timeout or partial kill, process group),
+    kill_tree says False and leaves the process as it was -- no agy-only fallback."""
+    rpc = aw._Rpc([sys.executable, "-I", "-S", FAKE], queue.Queue(), 1)
+    try:
+        monkeypatch.setattr(aw, "_job_kill", lambda job, timeout=5: False)
+        monkeypatch.setattr(aw, "_taskkill_tree", lambda pid: False)
+        monkeypatch.setattr(aw, "_group_kill", lambda proc, timeout=5: False)
+        assert rpc.kill_tree() is False
+        rpc.job = None                                 # the no-job path, too
+        assert rpc.kill_tree() is False
+        assert rpc.proc.poll() is None and rpc.alive
+    finally:
+        monkeypatch.undo()
+        rpc.proc.kill()
+        rpc.proc.wait(5)
+
+
+@pytest.mark.parametrize("outcome,ok", [(0, True), (1, False), (128, False), ("timeout", False)])
+def test_taskkill_counts_only_a_clean_exit(monkeypatch, outcome, ok):
+    def run(*a, **k):
+        if outcome == "timeout":
+            raise aw.subprocess.TimeoutExpired("taskkill", 10)
+        return types.SimpleNamespace(returncode=outcome)
+    monkeypatch.setattr(aw.subprocess, "run", run)
+    assert aw._taskkill_tree(1234) is ok
+
+
+def test_reset_confirms_before_the_new_session_id(harness):
+    harness.start()
+    harness.w.reset()
+    harness.wait("session", pred=lambda p: p == "s-2")
+    kinds = harness.kinds()
+    assert kinds.index("reset_done") < len(kinds) - 1 - kinds[::-1].index("session")
+    assert len(harness.requests("session/new")) == 2
+
+
+def test_resume_success_and_failure(harness):
+    harness.start()
+    harness.w.resume("old-1")
+    harness.wait("resumed")
+    assert ("session", "old-1") in harness.seen
+    params = harness.requests("session/resume")[0]
+    assert params["sessionId"] == "old-1" and "systemPrompt" in params["_meta"]["antigravity"]
+    harness.w.resume("gone")
+    harness.wait("resume_failed")
+    assert harness.w._session_id == "old-1"           # the previous one is kept
+    harness.w.ask("hi")
+    harness.wait("turn_done")
+    assert harness.requests("session/prompt")[-1]["sessionId"] == "old-1"
+
+
+def test_compact_reports_and_its_summary_is_not_chat(harness):
+    harness.start()
+    harness.w.ask("hi")
+    harness.wait("turn_done")
+    harness.wait("ctx")
+    n = len(harness.seen)
+    harness.w.compact()
+    assert harness.wait("compacting") == {"pre_tokens": 1000}
+    done = harness.wait("compact_done")
+    assert done["status"] == "ok" and done["detail"] is None
+    assert done["meta"]["pre_tokens"] == 1000 and done["meta"]["post_tokens"] is None
+    after = [k for k, _ in harness.seen[n:]]
+    assert "delta" not in after and "turn_done" not in after and "ctx" not in after
+    assert harness.requests("session/prompt")[-1]["prompt"] == [{"type": "text", "text": "/compact"}]
+
+
+def test_list_sessions_rows(harness):
+    harness.start()
+    harness.w.list_sessions()
+    rows = harness.wait("agy_sessions")
+    assert [r["id"] for r in rows] == ["old-2", "old-1"]          # newest first, id-less dropped
+    assert rows[1]["title"] == "Summarise the deck" and rows[0]["mtime"] > rows[1]["mtime"]
+    assert harness.requests("session/list")[0]["cwd"] == aw.WORKING_DIR
+
+
+def test_quota_becomes_agy_quota_and_a_reading(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_REMAINING", "0.15")
+    harness.start()
+    q = harness.event("agy_quota")
+    w = q["windows"]["seven_day"]
+    assert w["utilization"] == pytest.approx(0.85)
+    assert w["resets_at"] == pytest.approx(1798175568.0)          # 2026-12-25T05:12:48Z, epoch s
+    assert q["status"] is None
+    r = harness.event("quota")
+    assert r["status"] == "allowed_warning" and r["window"] == "seven_day"
+    assert harness.cli_runs("usage")[0] == ["usage", "--json"]
+
+
+def test_auth_changes_are_announced_once_each(harness):
+    harness.start()
+    assert harness.event("agy_auth") == {"ok": True}
+    harness.auth_file.write_text("out")
+    harness.w.recheck_auth()
+    assert harness.wait("agy_auth", timeout=10) == {"ok": False}
+    harness.auth_file.write_text("in")
+    harness.w.recheck_auth()
+    assert harness.wait("agy_auth", timeout=10) == {"ok": True}
+    assert sum(1 for k, _ in harness.seen if k == "agy_auth") == 3
+
+
+def test_a_signed_out_session_open_says_how_to_sign_in(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_AGY_NEW_FAIL", "auth")
+    harness.start(wait_ready=False)
+    err = harness.wait("error")
+    assert "agy login" in err
+    assert harness.event("agy_auth") == {"ok": False}
+
+
+def test_quota_failure_reads_as_a_rate_limit(harness):
+    harness.start()
+    harness.w.ask("FAIL")
+    harness.wait("turn_done")
+    result = next(p for k, p in harness.seen if k == "result")
+    assert result["is_error"] is True and result["subtype"] == "rate_limit_error"
+    assert "Quota exceeded" in result["result"]
+    assert "error" not in harness.kinds()           # said once, by the result
+
+
+def test_auth_failure_rechecks_the_login(harness):
+    harness.start()
+    harness.event("agy_auth")
+    before = len(harness.cli_runs("login"))
+    harness.w.ask("AUTHFAIL")
+    harness.wait("turn_done")
+    result = next(p for k, p in harness.seen if k == "result")
+    assert result["subtype"] == "authentication_error" and "agy login" in result["result"]
+    harness.wait_for(lambda: len(harness.cli_runs("login")) > before)
+
+
+def test_refusal_is_an_error_result(harness):
+    harness.start()
+    harness.w.ask("REFUSE")
+    harness.wait("turn_done")
+    result = next(p for k, p in harness.seen if k == "result")
+    assert result["is_error"] is True and result["subtype"] == "refusal"
+
+
+def test_process_death_mid_turn_then_the_next_ask_resumes_the_session(harness):
+    harness.start()
+    harness.w.ask("DIE now")
+    err = harness.wait("error")
+    assert "stopped unexpectedly" in err
+    harness.wait("turn_done")
+    harness.w.ask("hello again")
+    harness.wait("result")
+    assert harness.requests("session/resume")[-1]["sessionId"] == "s-1"
+    assert harness.requests("session/prompt")[-1]["sessionId"] == "s-1"
+
+
+def test_attachments_inline_images_and_name_bad_files(harness, tmp_path):
+    img = tmp_path / "shot.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"0" * 16)
+    harness.start()
+    harness.w.ask("look", [str(img), str(tmp_path / "gone.png")])
+    err = harness.wait("error")
+    assert "gone.png" in err and "no longer there" in err
+    harness.wait("turn_done")
+    blocks = harness.requests("session/prompt")[0]["prompt"]
+    assert blocks[0] == {"type": "text", "text": "look"}
+    assert blocks[1]["type"] == "image" and blocks[1]["mimeType"] == "image/png"
+    import base64
+    assert base64.b64decode(blocks[1]["data"]) == img.read_bytes()
+
+
+def test_mcp_servers_in_acp_spelling(monkeypatch):
+    monkeypatch.setattr(aw, "MCP_SERVERS", {
+        "files": {"command": "npx", "args": ["-y", "srv"], "env": {"K": "v"}},
+        "web": {"type": "http", "url": "https://x.example/mcp", "headers": {"A": "b"}},
+        "old": {"type": "sse", "url": "https://y.example/sse"}})
+    assert aw._acp_mcp_servers() == [
+        {"name": "files", "command": "npx", "args": ["-y", "srv"],
+         "env": [{"name": "K", "value": "v"}]},
+        {"type": "http", "name": "web", "url": "https://x.example/mcp",
+         "headers": [{"name": "A", "value": "b"}]}]
+
+
+def test_no_agy_cli_says_how_to_install_and_ends_the_turn(monkeypatch):
+    monkeypatch.setattr(aw, "agy_command", lambda: None)
+    q = queue.Queue()
+    w = aw.AgyWorker(q)
     w.start()
     try:
-        w.ask("ping one")
-        evts = _drain(ui_q)
-        assert ("session", "conv-test-1") in evts
-        tools = [p for k, p in evts if k == "tool"]
-        assert tools == [("Read", {"file_path": "notes.md"})]   # deduped by step_index
-        deltas = "".join(p for k, p in evts if k == "delta")
-        assert "Echo: ping one" in deltas
-        assert "not json noise" not in deltas
-        assert any(k == "result" and not p["is_error"] for k, p in evts)
-        assert any(k == "ctx_tokens" and p == 1200 for k, p in evts)
-
-        # Resume path emits resumed with requested session id
-        w.resume("conv-resume-99")
-        w.ask("after resume")
-        evts2 = _drain(ui_q)
-        assert ("session", "conv-resume-99") in evts2
-        assert ("resumed", None) in evts2
-        assert "Echo: after resume" in "".join(p for k, p in evts2 if k == "delta")
+        k, p = q.get(timeout=5)
+        assert k == "error"
+        assert "install.ps1" in p and "agy login" in p
+        w.ask("hi")
+        kinds = []
+        end = time.monotonic() + 5
+        while "turn_done" not in kinds and time.monotonic() < end:
+            kinds.append(q.get(timeout=5)[0])
+        assert kinds[-1] == "turn_done" and "error" in kinds
     finally:
         w.shutdown()
-        w.join(timeout=3)
+        w.join(5)
 
 
-def test_normalize_permission_mode_maps_claude_modes(monkeypatch):
-    monkeypatch.setattr(aw, "AGY_PERMISSION_MODE", "dangerously-skip-permissions")
-    assert aw.normalize_permission_mode("bypassPermissions") == "dangerously-skip-permissions"
-    assert aw.normalize_permission_mode("acceptEdits") == "accept-edits"
-    assert aw.normalize_permission_mode("default") == "dangerously-skip-permissions"
-    assert aw.normalize_permission_mode("bypassPermissions", read_only=True) == "plan"
-    assert aw.normalize_permission_mode("auto") == "auto"
-    assert aw.normalize_permission_mode("unknown-mode") == "dangerously-skip-permissions"
+@pytest.mark.parametrize("msg,sub", [
+    ("Quota exceeded: RESOURCE_EXHAUSTED", "rate_limit_error"),
+    ("429 Too Many Requests", "rate_limit_error"),
+    ("Unauthenticated: please run agy login", "authentication_error"),
+    ("something else broke", "error"),
+])
+def test_error_subtypes(msg, sub):
+    assert aw._agy_subtype(msg) == sub
 
 
-def test_resume_pending_mismatch_emits_resume_lost():
-    ui_q = queue.Queue()
-    w = aw.AgyWorker(ui_q)
-    w._conversation_id = "conv-old"
-    w._resume_pending = True
-    w._on_event({"event": "init", "conversation_id": "conv-new", "init": {}})
-    evts = [ui_q.get_nowait() for _ in range(ui_q.qsize())]
-    assert ("resume_lost", None) in evts
-    assert w._conversation_id == "conv-new"
-    assert w._resume_pending is False
+def test_tool_lines_use_the_claude_side_names():
+    assert aw._tool_line({"kind": "read", "title": "File x",
+                          "locations": [{"path": "C:\\a\\x.py"}]}) == ("Read", {"file_path": "C:\\a\\x.py"})
+    assert aw._tool_line({"kind": "edit", "rawInput": {"TargetFile": "b.py"}}) == \
+        ("Edit", {"file_path": "b.py"})
+    assert aw._tool_line({"kind": "search", "title": "TODO"}) == ("Grep", {"pattern": "TODO"})
+    assert aw._tool_line({"kind": "fetch", "rawInput": {"Url": "https://e.x"}}) == \
+        ("WebFetch", {"url": "https://e.x"})
+    assert aw._tool_line({"kind": "think", "title": "Planning"}) == ("Planning", {})
 
 
-def test_idle_exit_missing_conversation_emits_resume_failed():
-    ui_q = queue.Queue()
-    w = aw.AgyWorker(ui_q)
-    w._conversation_id = "conv-gone"
-    w._resume_id = "conv-gone"
-    w._resume_pending = True
-    w._stderr_tail.append('conversation "conv-gone" not found')
-    w._on_exit(1)
-    evts = [ui_q.get_nowait() for _ in range(ui_q.qsize())]
-    assert ("resume_failed", None) in evts
-    assert w._conversation_id is None and w._resume_id is None
+def test_read_only_warns_about_agys_own_allow_rules(harness, tmp_path, monkeypatch):
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"permissions": {"allow": ["command(git)",
+                                                              "read_file(/var/log)"]}}))
+    monkeypatch.setattr(aw, "_AGY_SETTINGS", settings)
+    harness.start(permission_mode="plan")
+    line = harness.event("system", pred=lambda t: "allow rules" in t)
+    assert "command(git)" in line and "read_file" not in line and "Read-only can't" in line
 
 
-def test_pdf_text_respects_max_inline_doc_bytes(monkeypatch, tmp_path):
-    pdf = tmp_path / "huge.pdf"
-    pdf.write_bytes(b"%PDF-1.4")
-    monkeypatch.setattr(aw, "MAX_INLINE_DOC_BYTES", 4)
-    assert aw._pdf_text(pdf, 0) == ("", 0)
+def test_a_session_nothing_was_sent_in_is_closed_and_deleted_when_replaced(harness):
+    """agy writes every session/new to disk; the one opened at launch or by Clear and never
+    used must not be left behind — and a used one must never be deleted."""
+    harness.start()
+    empty = harness.event("session")
+    harness.w.reset()                                     # nothing sent: closed + dropped
+    harness.wait("reset_done")
+    used = harness.wait("session")
+    harness.wait_for(lambda: ["conversations", "clean", "--yes", empty]
+                     in harness.cli_runs("conversations"), 30)
+    assert {"sessionId": empty} in harness.requests("session/close")   # let go of it first
+    harness.w.ask("hi")
+    harness.wait("turn_done")
+    harness.w.reset()                                     # something sent: closed, kept
+    harness.wait("reset_done")
+    last = harness.wait("session")
+    harness.wait_for(lambda: {"sessionId": used} in harness.requests("session/close"), 30)
+    harness.w.shutdown()                                  # unused at close: dropped
+    harness.w.join(10)
+    harness.wait_for(lambda: ["conversations", "clean", "--yes", last]
+                     in harness.cli_runs("conversations"), 30)
+    assert ["conversations", "clean", "--yes", used] not in harness.cli_runs("conversations")
 
 
-def test_remember_attach_dirs_tracks_external_parents(tmp_path):
-    ext = tmp_path / "external_docs"
-    ext.mkdir()
-    doc = ext / "spec.pdf"
-    doc.write_bytes(b"%PDF")
-    w = aw.AgyWorker(queue.Queue())
-    w._remember_attach_dirs([str(doc)])
-    assert str(ext.resolve()) in w._extra_add_dirs
-    assert str(ext.resolve()) in w._current_launch_sig()[3]
+def test_offline_is_not_signed_out(harness):
+    harness.start()
+    assert harness.event("agy_auth") == {"ok": True}
+    harness.auth_file.write_text("offline")       # `login --status` now exits 1, "could not verify"
+    runs = len(harness.cli_runs("login"))
+    harness.w.recheck_auth()
+    harness.wait_for(lambda: len(harness.cli_runs("login")) > runs, 30)
+    end = time.monotonic() + 2                     # let its answer be handled
+    while time.monotonic() < end:
+        try:
+            harness.seen.append(harness.q.get(timeout=0.1))
+        except queue.Empty:
+            pass
+    assert ("agy_auth", {"ok": False}) not in harness.seen
 
 
-def test_interrupt_proc_skips_stale_generation(monkeypatch):
-    calls = []
-    monkeypatch.setattr(aw, "_terminate_tree", lambda proc, force=False: calls.append((proc, force)))
-    w = aw.AgyWorker(queue.Queue())
-    t1 = object()
-    w._gen = 2
-    w._turn = object()
-    w._interrupt_proc("proc-1", gen=1, turn_obj=t1)
-    w._interrupt_proc("proc-1", gen=2, turn_obj=t1)
-    assert calls == []
-    w._interrupt_proc("proc-1", gen=2, turn_obj=w._turn)
-    assert calls == [("proc-1", False)]
+def test_the_allow_rule_warning_comes_on_every_entry_into_read_only(harness, tmp_path, monkeypatch):
+    """Full access "default" and Read-only are the same agy mode: entering Read-only from it
+    must still warn."""
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"permissions": {"allow": ["command(git)"]}}))
+    monkeypatch.setattr(aw, "_AGY_SETTINGS", settings)
+    harness.start(permission_mode="default")
+    harness.w.set_permission_mode("plan")
+    assert harness.wait("permission_mode") == "plan"
+    assert "command(git)" in harness.wait("system", pred=lambda t: "allow rules" in t)
+
+
+def test_a_resumed_conversation_is_never_deleted_as_unused(harness):
+    harness.start()
+    first = harness.event("session")
+    harness.w.resume("s-old")                             # nothing sent in it here
+    harness.wait("resumed")
+    harness.w.reset()
+    harness.wait("reset_done")
+    harness.wait("session")
+    harness.wait_for(lambda: {"sessionId": "s-old"} in harness.requests("session/close"), 30)
+    harness.wait_for(lambda: ["conversations", "clean", "--yes", first]   # the empty one
+                     in harness.cli_runs("conversations"), 30)            # the resume replaced
+    assert ["conversations", "clean", "--yes", "s-old"] not in harness.cli_runs("conversations")

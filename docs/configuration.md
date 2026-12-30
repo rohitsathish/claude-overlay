@@ -30,7 +30,9 @@ Overridable: `WORKING_DIR`, `MODEL`, `MODEL_MENU_FILTER`, `QUEUE_MESSAGES`, `EFF
 `SHOT_FORMAT`, `SHOT_JPEG_QUALITY`, `SHOT_DEDUPE_BITS`, `HIDE_SCREENSHOT_TOOL`, `THEME`,
 `SHOW_IN_SCREEN_SHARE_DEFAULT`, `TASKBAR_BUTTON`, `TRAY_ICON`, `SINGLE_INSTANCE`, `HOTKEY`, `WINDOW_ALPHA`,
 `CORNER_RADIUS`, `ORB_SIZE`, `FONT_SANS` / `FONT_SERIF` / `FONT_MONO`, and for Codex mode
-`CODEX_MODEL`, `CODEX_EFFORT`, `CODEX_SANDBOX`, `CODEX_APPROVALS_REVIEWER`.
+`CODEX_MODEL`, `CODEX_EFFORT`, `CODEX_SANDBOX`, `CODEX_APPROVALS_REVIEWER`, and for AGY mode
+`AGY_MODEL` (empty = your agy default) and `AGY_EFFORT` (`low` / `medium` / `high` / `xhigh`,
+or empty for your own agy setting).
 
 Precedence, weakest to strongest: the constants in `config.py` < `config.json` < an
 explicitly set `CLAUDE_OVERLAY_*` env var — and the remembered ⚙-toggle state
@@ -91,7 +93,7 @@ The settings themselves:
 - `WORKING_DIR` — folder Claude operates in (default: your home directory).
 - `THEME` — `"light"` (warm paper) or `"dark"`.
 - `TASKBAR_BUTTON` — `True` (default) gives the frameless window a real, clickable
-  Windows taskbar button (on a Mac: the Clawd icon in the menu bar); `False` for the pure
+  Windows taskbar button (on a Mac: a Dock icon); `False` for the pure
   no-taskbar floating overlay.
 - `TRAY_ICON` (or `CLAUDE_OVERLAY_TRAY_ICON`) — Windows: `True` (default) keeps the Clawd
   icon in the notification area while the app runs, even when the window is hidden. Click
