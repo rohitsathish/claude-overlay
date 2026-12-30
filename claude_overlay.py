@@ -2915,9 +2915,10 @@ class Overlay:
             return
         tight = (1 < avail < self.px(405))
         try:
-            if tight and lbl.winfo_ismapped():
+            packed = lbl.winfo_manager() == "pack"     # not ismapped: true before the first show
+            if tight and packed:
                 lbl.pack_forget()
-            elif not tight and not lbl.winfo_ismapped():
+            elif not tight and not packed:
                 if mark is not None:
                     lbl.pack(side="left", after=mark)
                 else:
@@ -4347,8 +4348,10 @@ class Overlay:
                 step = -1 if getattr(ev, "delta", 0) > 0 else 1
                 body_cv.yview_scroll(step, "units")
                 return "break"
-            for wg in (panel, body_cv, body) + tuple(body.winfo_children()):
+            under = [panel]                # every descendant: Tk doesn't pass the wheel upwards
+            for wg in under:
                 wg.bind("<MouseWheel>", _wheel, add="+")
+                under.extend(wg.winfo_children())
         panel.place(x=self.px(UI_SPACE_LG), y=place_y, anchor="nw", width=panel_w, height=panel_h)
         shadow.place(x=self.px(UI_SPACE_LG + 2), y=place_y + self.px(2),
                      anchor="nw", width=panel_w, height=panel_h)
@@ -9605,8 +9608,9 @@ class Overlay:
                 self._maybe_explain_ring()
         elif kind == "codex_models":
             self._codex_models = [m for m in (payload or []) if isinstance(m, dict)]
-            pending, self._pending_model = self._pending_model, None
-            if pending and self.provider == "codex":
+            pending = self._pending_model if self.provider == "codex" else None
+            if pending:
+                self._pending_model = None
                 if pending in {m.get("id") for m in self._codex_models}:
                     self._chosen_model = pending
                     self.worker.set_model(pending)
@@ -9638,8 +9642,9 @@ class Overlay:
                 self._maybe_explain_ring()
         elif kind == "agy_models":
             self._agy_models = [m for m in (payload or []) if isinstance(m, dict)]
-            pending, self._pending_model = self._pending_model, None
-            if pending and self.provider == "agy":
+            pending = self._pending_model if self.provider == "agy" else None
+            if pending:
+                self._pending_model = None
                 if any(m.get("id") == pending for m in self._agy_models):
                     self._chosen_model = pending
                     self.worker.set_model(pending)
@@ -9677,6 +9682,8 @@ class Overlay:
             self._md_finalize()          # the turn ended → give the last line full block styling
             self._finish_turn_copy()     # then a Copy button under the reply
             self._finish_turn_history()  # canonical turn record for cross-provider transfer
+            if (self._handoff_in_flight or {}).get("error"):
+                self._rollback_failed_handoff()   # keeps the turn if any reply was recorded
             self._ctx_sample_due = True  # arm one burn-rate sample for the usage refresh coming
             self._set_busy(False)
             self._maybe_flag_done()      # badge the orb if this finished while collapsed
@@ -9765,7 +9772,8 @@ class Overlay:
             self._forget_sent_shots()
         elif kind == "error":
             self.add_err(str(payload))
-            self._rollback_failed_handoff()
+            if self._handoff_in_flight:      # judged at turn_done: an error can come mid-reply,
+                self._handoff_in_flight["error"] = True   # or only be about a skipped attachment
             self._set_busy(False)
             # Any error may mean the turn (and its screenshot) never reached the model, or
             # that the worker reconnected into a fresh session. Deliberately coarse: the

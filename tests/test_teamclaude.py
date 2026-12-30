@@ -210,6 +210,7 @@ class TestClaudeRoute:
         ("ANTHROPIC_API_KEY", "sk-ant-x"),
         ("ANTHROPIC_BEDROCK_BASE_URL", "https://bedrock"),
         ("ANTHROPIC_VERTEX_BASE_URL", "https://vertex"),
+        ("CLAUDE_CODE_GATEWAY_URL", "https://gateway"),
         ("ANTHROPIC_BASE_URL", "https://my-gateway.example"),
         ("CLAUDE_CODE_USE_BEDROCK", "1"),
         ("ANTHROPIC_AUTH_TOKEN", "pre-minted"),

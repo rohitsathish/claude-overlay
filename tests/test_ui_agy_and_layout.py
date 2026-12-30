@@ -406,3 +406,62 @@ def test_responsive_layout_invariants_across_sizes(overlay, monkeypatch, w, h):
     finally:
         overlay._set_busy(False)
         overlay.root.geometry(before)
+
+
+# ── an error during the first turn after Transfer context ────────────────────
+
+def _transferred(ov):
+    ov.auto_shot = False
+    _send_and_reply(ov, "Q1", "A1")
+    assert ov.switch_provider("agy", mode="transfer") is True
+    _type(ov, "Q2")
+    ov._send_or_stop()
+
+
+def test_a_reply_cut_off_by_an_error_keeps_its_question(overlay):
+    _transferred(overlay)
+    overlay._handle("delta", "partial reply")
+    overlay._handle("error", "AGY stopped unexpectedly")
+    overlay._handle("turn_done", None)
+    assert [m["text"] for m in overlay._chat_history] == ["Q1", "A1", "Q2", "partial reply"]
+    assert overlay._handoff_pending is False
+
+
+def test_an_error_before_any_reply_sends_the_context_again(overlay):
+    _transferred(overlay)
+    overlay._handle("error", "AGY couldn't start")
+    overlay._handle("turn_done", None)
+    assert [m["text"] for m in overlay._chat_history] == ["Q1", "A1"]
+    assert overlay._handoff_pending is True
+
+
+def test_a_skipped_attachment_does_not_send_the_context_twice(overlay):
+    _transferred(overlay)
+    overlay._handle("error", "Not sent:\n  huge.png")       # the message itself went out
+    overlay._handle("delta", "A2")
+    overlay._handle("result", {"is_error": False, "subtype": "success"})
+    overlay._handle("turn_done", None)
+    assert [m["text"] for m in overlay._chat_history] == ["Q1", "A1", "Q2", "A2"]
+    assert overlay._handoff_pending is False
+
+
+def test_narrow_titlebar_hides_the_title_even_before_the_first_show(overlay, monkeypatch):
+    monkeypatch.setattr(overlay.titlebar, "winfo_width", lambda: overlay.px(340))
+    overlay._last_switch_tight = None
+    try:
+        overlay._on_titlebar_configure()
+        assert overlay.title_lbl.winfo_manager() == ""
+    finally:
+        monkeypatch.undo()
+        overlay._sync_title_lbl_visibility(overlay.px(440))
+        overlay._last_switch_tight = None
+    assert overlay.title_lbl.winfo_manager() == "pack"
+
+
+def test_the_wheel_scrolls_a_clipped_settings_panel_from_any_row(overlay, monkeypatch):
+    monkeypatch.setattr(overlay.root, "winfo_height", lambda: overlay.px(co.UI_WIN_MIN[1]))
+    overlay._gear_menu()
+    under = [overlay._settings_panel]
+    for w in under:
+        under.extend(w.winfo_children())
+    assert len(under) > 30 and all(w.bind("<MouseWheel>") for w in under)

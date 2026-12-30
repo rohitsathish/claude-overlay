@@ -273,6 +273,7 @@ def _clean_overlay(ov):
     ov._codex_paused = False
     ov._paused_worker = None
     ov._chosen_model = None
+    ov._pending_model = None
     ov._resume_started = None
     try:
         if not ov.expanded:

@@ -34,6 +34,16 @@ def test_the_allowance_is_the_one_the_model_in_use_draws_on():
     assert set(q["pools"]) == {"gemini", "claude_gpt"}
 
 
+def test_two_groups_in_one_pool_keep_the_reading_furthest_along():
+    group = lambda name, left: {"name": name, "buckets": [
+        {"window": "weekly", "remaining_fraction": left, "reset_time": None}]}
+    pools = agyextra.usage_pools(json.dumps({"command": {"data": {"groups": [
+        group("Gemini Pro", 0.05), group("Gemini Flash", 0.80),
+        group("Claude", 0.0), group("GPT", 0.90)]}}}), aw._parse_usage)
+    assert round(pools["gemini"]["seven_day"]["utilization"], 2) == 0.95
+    assert pools["claude_gpt"]["seven_day"]["utilization"] == 1.0
+
+
 def test_changing_the_model_changes_the_allowance_shown():
     w = _worker("gemini-helium")
     w._bg_done(None, "quota", (0, USAGE, ""))

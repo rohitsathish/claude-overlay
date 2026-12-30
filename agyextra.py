@@ -66,19 +66,20 @@ def pool_for(model):
 
 
 def usage_pools(stdout, parse):
-    """`agy usage --json` → {pool: {window: reading}}, each group read by `parse` (agyworker's
-    own parser). None when there is nothing to read."""
+    """`agy usage --json` → {pool: {window: reading}}, each pool's groups read by `parse`
+    (agyworker's own parser, which keeps the reading furthest along). None when there is nothing to read."""
     try:
         groups = json.loads(stdout)["command"]["data"]["groups"]
     except Exception:
         return None
-    pools = {}
+    by_pool = {}
     for g in groups if isinstance(groups, list) else []:
-        wins = parse(json.dumps({"command": {"data": {"groups": [g]}}}))
-        if wins:
-            name = str(g.get("name") or "").lower()
-            pools["claude_gpt" if "claude" in name or "gpt" in name else "gemini"] = wins
-    return pools or None
+        name = str(g.get("name") or "").lower() if isinstance(g, dict) else ""
+        by_pool.setdefault("claude_gpt" if "claude" in name or "gpt" in name else "gemini",
+                           []).append(g)
+    pools = {p: parse(json.dumps({"command": {"data": {"groups": gs}}}))
+             for p, gs in by_pool.items()}
+    return {p: wins for p, wins in pools.items() if wins} or None
 
 
 def pick_pool(pools, model):
