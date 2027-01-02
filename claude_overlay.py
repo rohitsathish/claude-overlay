@@ -8196,7 +8196,8 @@ class Overlay:
             self._keyboard = keyboard
         except Exception as e:
             self._keyboard = None
-            self.root.after(300, lambda: self.add_sys(f"(global hotkey unavailable: {e})"))
+            note = f"(global hotkey unavailable: {e})"    # `e` is gone after this block
+            self.root.after(300, lambda: self.add_sys(note))
 
     # Longer than the slowest Windows key-repeat interval (~400 ms), so a held combo's
     # auto-repeats always fall inside it.

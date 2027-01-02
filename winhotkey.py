@@ -68,7 +68,8 @@ def parse_hotkey(spec, vk_key_scan=None):
             mods |= _MODS[part]
             continue
         vk = _KEYS.get(part)
-        if vk is None and vk_key_scan and len(part) == 1 and part.isprintable():
+        if vk is None and vk_key_scan and len(part) == 1 and part.isprintable() \
+                and ord(part) <= 0xFFFF:             # VkKeyScanW takes one WCHAR
             scan = vk_key_scan(part) & 0xFFFF
             if scan != 0xFFFF:                  # -1: no key on this layout types it
                 vk, state = scan & 0xFF, scan >> 8
@@ -153,6 +154,8 @@ class _Registration:
             # returns has somewhere to land.
             self._user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_NOREMOVE)
             self.thread_id = self._kernel32.GetCurrentThreadId()
+            if self._stopping.is_set():      # start() already gave up and fell back
+                return
             registered = bool(self._user32.RegisterHotKey(
                 None, self.id, self.mods | MOD_NOREPEAT, self.vk))
             if not registered:

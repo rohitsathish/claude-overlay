@@ -166,6 +166,7 @@ def _no_real_telemetry():
 
 
 REAL_CHECK_CLI_UPDATE = None     # the unstubbed Overlay._check_cli_update, set by the fixture
+REAL_REGISTER_HOTKEY = None      # likewise Overlay._register_hotkey
 
 
 @pytest.fixture(scope="session")
@@ -180,6 +181,8 @@ def _overlay_singleton():
     # Both CLIs "installed", whatever this machine has: a CI runner has no codex, and the
     # switch tests must not depend on it. Tests of the missing-CLI path patch it per test.
     mp.setattr(co.Overlay, "_cli_available", lambda self, provider: True)
+    global REAL_REGISTER_HOTKEY
+    REAL_REGISTER_HOTKEY = co.Overlay._register_hotkey
     mp.setattr(co.Overlay, "_register_hotkey", lambda self: None)
     mp.setattr(co.Overlay, "_install_tray_icon", lambda self: None)   # no real tray icon
     mp.setattr(co.Overlay, "_check_for_update", lambda self: None)

@@ -121,6 +121,12 @@ def test_parse_hotkey_asks_the_layout_about_other_characters():
     assert wh.parse_hotkey("alt+é", lambda c: 0x00DE) == (ALT, 0xDE)
     with pytest.raises(ValueError):
         wh.parse_hotkey("alt+é", lambda c: -1)
+    # Ctrl, Alt, and both (AltGr).
+    assert wh.parse_hotkey("é", lambda c: 0x0245) == (CTRL, 0x45)
+    assert wh.parse_hotkey("é", lambda c: 0x0445) == (ALT, 0x45)
+    assert wh.parse_hotkey("é", lambda c: 0x0645) == (CTRL | ALT, 0x45)
+    with pytest.raises(ValueError):                      # outside the BMP: never asked
+        wh.parse_hotkey("alt+\U0001F600", lambda c: 0x0041)
 
 
 # ── RegisterHotKey ──────────────────────────────────────────────────────────────────────
@@ -213,6 +219,47 @@ def test_works_without_keyboard_installed():
     keys = make(FakeUser32(), keyboard=None)
     keys.add_hotkey("ctrl+alt+space", print)
     keys.unhook_all_hotkeys()
+    assert not hotkey_threads()
+
+
+def test_a_start_that_timed_out_never_registers():
+    release = threading.Event()
+
+    class SlowUser32(FakeUser32):
+        def PeekMessageW(self, *args):
+            release.wait(5)
+            return 0
+
+    user32 = SlowUser32()
+    keys = make(user32)
+    keys.START_TIMEOUT = 0.05
+    timer = threading.Timer(0.3, release.set)
+    timer.start()
+    try:
+        with pytest.raises(OSError):
+            keys.add_hotkey("ctrl+alt+space", print)
+    finally:
+        release.set()
+        timer.cancel()
+        for thread in hotkey_threads():
+            thread.join(5)
+    assert user32.named("register") == [] and not hotkey_threads()
+
+
+def test_one_failed_removal_does_not_stop_the_others():
+    class FlakyKeyboard(FakeKeyboard):
+        def remove_hotkey(self, handle):
+            self.removed.append(handle)
+            raise RuntimeError("hook gone")
+
+    user32, keyboard = FakeUser32(), FlakyKeyboard()
+    keys = make(user32, keyboard)
+    keys.add_hotkey("f8", print)
+    keys.add_hotkey("right alt+space", print)
+    keys.add_hotkey("left alt+space", print)
+    keys.remove_hotkey(9999)                             # unknown handle: a no-op
+    keys.unhook_all()
+    assert len(keyboard.removed) == 2 and len(user32.named("unregister")) == 1
     assert not hotkey_threads()
 
 
