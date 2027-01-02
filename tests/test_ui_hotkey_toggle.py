@@ -111,3 +111,20 @@ def test_held_hotkey_auto_repeat_toggles_once(overlay, monkeypatch):
     overlay._hotkey_last = time.monotonic() - (overlay.HOTKEY_REPEAT_GAP + 0.1)
     overlay._hotkey_fired()
     assert overlay._toggle_request is True
+
+
+def test_an_unavailable_hotkey_is_reported_in_the_chat(overlay, monkeypatch):
+    import claude_overlay as co
+    import conftest
+
+    def refuse(spec, callback):
+        raise OSError("taken")
+    layer = __import__("macutils" if co.IS_MAC else "win32utils")
+    monkeypatch.setattr(layer.hotkeys, "add_hotkey", refuse)
+    monkeypatch.setattr(overlay, "_keyboard", None, raising=False)
+    later, said = [], []
+    monkeypatch.setattr(overlay.root, "after", lambda ms, fn, *a: later.append(fn))
+    monkeypatch.setattr(overlay, "add_sys", said.append)
+    conftest.REAL_REGISTER_HOTKEY(overlay)
+    later[-1]()                               # runs after the except block has ended
+    assert said == ["(global hotkey unavailable: taken)"]

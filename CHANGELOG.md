@@ -6,6 +6,10 @@ This project follows [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Fixed
+- **Windows: the hotkey keeps working after sleep, and over Administrator windows.** It is now
+  registered with Windows itself (`RegisterHotKey`) instead of a keyboard hook, which Windows
+  could silently drop until the app was restarted. If another program already has the
+  combination, the overlay falls back to the old hook.
 - **Windows: the message box works after a hidden start.** With `START_HIDDEN`, the box could
   take no click, show no caret and ignore typing for as long as the app ran, because the
   keyboard focus had been left on an outer window that Tk doesn't listen to.

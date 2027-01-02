@@ -8187,23 +8187,28 @@ class Overlay:
                 # Carbon's hotkey API, behind the two calls used here. The `keyboard`
                 # library needs root on macOS; this needs no permission at all.
                 from macutils import hotkeys as keyboard
+            elif sys.platform == "win32":
+                # RegisterHotKey (winhotkey.py); it falls back to `keyboard` by itself.
+                from win32utils import hotkeys as keyboard
             else:
                 import keyboard
             keyboard.add_hotkey(HOTKEY, self._hotkey_fired)
             self._keyboard = keyboard
         except Exception as e:
             self._keyboard = None
-            self.root.after(300, lambda: self.add_sys(f"(global hotkey unavailable: {e})"))
+            note = f"(global hotkey unavailable: {e})"    # `e` is gone after this block
+            self.root.after(300, lambda: self.add_sys(note))
 
     # Longer than the slowest Windows key-repeat interval (~400 ms), so a held combo's
     # auto-repeats always fall inside it.
     HOTKEY_REPEAT_GAP = 0.5
 
     def _hotkey_fired(self):
-        # Runs on the hook thread. The `keyboard` library calls this on EVERY key-down while
-        # the combo matches, auto-repeat included, so a press held past the repeat delay
-        # queued hide → show → hide… and the window popped straight back. Only a press that
-        # follows a quiet gap counts; every repeat refreshes the gap, so a hold fires once.
+        # Runs on the hotkey's thread. The `keyboard` library (the Windows fallback) calls
+        # this on EVERY key-down while the combo matches, auto-repeat included, so a press
+        # held past the repeat delay queued hide → show → hide… and the window popped
+        # straight back. Only a press that follows a quiet gap counts; every repeat
+        # refreshes the gap, so a hold fires once. (RegisterHotKey uses MOD_NOREPEAT.)
         now = time.monotonic()
         last, self._hotkey_last = self._hotkey_last, now
         if now - last >= self.HOTKEY_REPEAT_GAP:

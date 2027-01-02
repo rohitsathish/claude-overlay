@@ -266,7 +266,7 @@ def check():
                            "debuglog.py", platform_layer,
                            "screengeom.py", "modelresolve.py", "cliupdate.py",
                            "authstate.py", "crashreport.py", "usage.py", "teamclaude.py",
-                           "singleinstance.py")
+                           "singleinstance.py", "winhotkey.py")
                if not os.path.isfile(os.path.join(repo_dir(), m))]
     if missing:
         problems.append(Problem(
@@ -344,7 +344,7 @@ def check():
             problems.append(Problem(
                 WARN, "keyboard",
                 f"the `keyboard` package isn't usable ({e.__class__.__name__}) - the overlay "
-                f"still runs, but the Ctrl+Alt+Space global hotkey won't work",
+                f"still runs, but has no fallback if Windows refuses the global hotkey",
                 pip_command()))
 
     # Optional by design, so WARN not FAIL - and the remedy points at the file these two

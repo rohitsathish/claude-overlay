@@ -112,7 +112,8 @@ allow rules.
 
 - Fonts default to **Noto Sans/Serif TC**; if they aren't installed it falls back
   to Segoe UI / Georgia automatically (no action needed).
-- The global hotkey uses the `keyboard` package; if it can't register, the app
-  still runs (you just lose the hotkey) and prints a note.
+- The global hotkey uses Windows' `RegisterHotKey`, with the `keyboard` package as a
+  fallback (for a combination another program has taken). If neither can register, the
+  app still runs (you just lose the hotkey) and prints a note.
 - Working folder, model, theme, etc. are all constants at the top of
   `config.py` — see [`docs/configuration.md`](docs/configuration.md) for the full list.
