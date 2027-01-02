@@ -14,6 +14,7 @@ import sys
 from config import TASKBAR_BUTTON, APP_ID, APP_ICON
 from screengeom import (clamp_bbox, compute_onscreen_move,   # noqa: F401  (re-exported)
                         _mon_rect, _visible_extent, _clamp_into)
+from winhotkey import hotkeys   # noqa: F401  (the global hotkey; re-exported)
 
 _CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 _CREATE_NEW_CONSOLE = 0x00000010 if sys.platform == "win32" else 0

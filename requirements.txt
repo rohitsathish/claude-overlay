@@ -19,7 +19,8 @@
 # it - with the failure named in a comment here - not a standing freeze.
 claude-agent-sdk>=0.2.87
 pillow>=10.0
-# The global hotkey on Windows. Not installed on macOS: there it needs root, and the
+# The fallback for the global hotkey on Windows (winhotkey.py uses RegisterHotKey first).
+# Not installed on macOS: there it needs root, and the
 # platform layer (macutils.py) registers the hotkey through Carbon instead.
 keyboard>=0.13.5; sys_platform == "win32"
 
